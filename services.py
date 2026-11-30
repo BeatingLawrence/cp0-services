@@ -16,7 +16,6 @@ from services_backend import Manager, Service, ServiceError, ScanResult, VERSION
 
 ESC_HOLD = 1.0
 REFRESH_INTERVAL = 5.0
-TRANSITION_TIMEOUT = 120.0
 VISIBLE_ROWS = 4
 DEMO = [
     Service('system', 'filesync.service', 'example-filesync', 'File Sync',
@@ -71,6 +70,8 @@ class UI:
         self.action_executor = ThreadPoolExecutor(max_workers=2)
         self.scan_future = None
         self.scan_epoch = 0
+        self.scan_forced = False
+        self.discard_scan = False
         self.epoch = 0
         self.pending = {}
         self.next_scan_at = 0.0
@@ -91,8 +92,20 @@ class UI:
             return
         self.force_scan = self.force_scan or force
         if self.scan_future is not None:
+            if force:
+                # Abort only the read-only inspection. Service commands use
+                # independent workers and must never be cancelled by refresh.
+                self.discard_scan = True
+                cancel = getattr(self.manager, 'cancel_scan', None)
+                if cancel:
+                    cancel()
             return
         self.scan_epoch = self.epoch
+        self.scan_forced = self.force_scan
+        self.discard_scan = False
+        prepare = getattr(self.manager, 'prepare_scan', None)
+        if prepare:
+            prepare()
         self.scan_future = self.scan_executor.submit(self.manager.scan, self.force_scan)
         self.force_scan = False
         self.next_scan_at = self.clock() + REFRESH_INTERVAL
@@ -162,9 +175,6 @@ class UI:
                     pending.accepted_epoch = self.epoch
                     self.next_scan_at = now
                 self.revision += 1
-            elif pending.accepted_epoch >= 0 and now - pending.requested_at >= TRANSITION_TIMEOUT:
-                del self.pending[key]
-                self._error(pending.service.name + ': state could not be confirmed. Refresh before retrying.')
         if self.scan_future is not None and self.scan_future.done():
             future, epoch = self.scan_future, self.scan_epoch
             self.scan_future = None
@@ -172,8 +182,13 @@ class UI:
                 result = future.result()
             except Exception as exc:
                 result = ScanResult([], (str(exc),), frozenset(('system', 'user')))
-            self._apply_scan(result, epoch)
-            self.next_scan_at = now if epoch < self.epoch or self.force_scan else max(self.next_scan_at, now)
+            if not self.discard_scan:
+                if self.scan_forced and not result.warnings:
+                    if self.last_failure:
+                        self.revision += 1
+                    self.last_failure = ''
+                self._apply_scan(result, epoch)
+            self.next_scan_at = now if epoch < self.epoch or self.force_scan or self.discard_scan else max(self.next_scan_at, now)
         if not self.demo and not self.quit and self.scan_future is None and now >= self.next_scan_at:
             self.refresh()
 
@@ -228,6 +243,11 @@ class UI:
         if key == 'KEY_ESC':
             self.page = 'list'
             return
+        if key == 'KEY_U':
+            self.page = 'list'
+            self.next_scan_at = self.clock()
+            self.refresh(force=True)
+            return
         if key == 'KEY_I':
             self.page = 'errors' if self.errors else 'detail'
             self.error_page = 0
@@ -246,9 +266,6 @@ class UI:
             self.selected = (self.selected + 1) % max(1, len(self.services))
         elif key == 'KEY_ENTER':
             self.page = 'list' if self.page == 'detail' else 'detail'
-        elif key == 'KEY_U':
-            self.next_scan_at = self.clock()
-            self.refresh(force=True)
         elif key == 'KEY_S' and self.current:
             self.request('stop' if self.current.running else 'start')
         elif key == 'KEY_R':
@@ -329,13 +346,16 @@ class UI:
                     text(9, 107, 'Press I for error details.', red, small)
         d.line((8, 152, 312, 152), fill='#293b4b')
         if self.page == 'errors':
-            text(9, 156, 'F/X Scroll   Enter Close', muted, small)
+            text(9, 156, 'F/X Scroll   Enter Close   U Refresh', muted, small)
         else:
-            footer = 'S Start/Stop   R Restart   B Boot'
+            footer = 'S Start/Stop   R Restart   B Boot   U Refresh'
             text((320 - d.textlength(footer, font=normal)) / 2, 155, footer)
         return im
 
     def close(self):
+        cancel = getattr(self.manager, 'cancel_scan', None)
+        if cancel:
+            cancel()
         self.scan_executor.shutdown(wait=True, cancel_futures=True)
         self.action_executor.shutdown(wait=True, cancel_futures=True)
 

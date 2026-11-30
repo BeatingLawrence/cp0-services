@@ -1,23 +1,23 @@
-# Services 0.2.0 — Cardputer Zero
+# Services 0.2.1 — Cardputer Zero
 
 A keyboard-driven service manager for installed Cardputer Zero apps. The
 320×170 framebuffer UI lists package-owned systemd services, their state and
 autostart setting. Four services fit on screen, with one compact footer:
 
-**S Start/Stop · R Restart · B Boot**
+**S Start/Stop · R Restart · B Boot · U Refresh**
 
 Opening or closing Services does not change any service or boot setting.
 All project content and UI text are in English.
 
 ## Install or upgrade
 
-Copy `cp0-services_0.2.0_all.deb` to the Cardputer Zero, then run:
+Copy `cp0-services_0.2.1_all.deb` to the Cardputer Zero, then run:
 
 ```sh
-sudo apt install ./cp0-services_0.2.0_all.deb
+sudo apt install ./cp0-services_0.2.1_all.deb
 ```
 
-Open **Services** from the launcher. The same command upgrades version 0.1.0.
+Open **Services** from the launcher. The same command upgrades earlier versions.
 Close the previous running instance before reopening the updated app. The
 package uses architecture `all` because its Python code runs on the ARM64
 device without compilation.
@@ -28,14 +28,15 @@ device without compilation.
 - **S**: start a stopped service, or stop a running service.
 - **R**: restart; also starts a stopped service.
 - **B**: toggle persistent autostart, without starting or stopping the service.
+- **U Refresh**: force a fresh app catalog and service-state scan, including from the error page.
 
 These controls act immediately. Duplicate commands for a pending service are
 ignored; other rows remain available. Actions are scoped to one app-owned
 service. There is no global stop command.
 
 **Enter** opens optional details: unit name, package, scope, PID and triggers.
-**I** opens error details when available; **U** forces a catalog refresh.
-These secondary keys are deliberately omitted from the main footer. Short
+**I** opens error details when available. These secondary keys are deliberately
+omitted from the main footer. Short
 **Esc** goes back; holding **Esc** for one second exits.
 
 ## State changes
@@ -56,8 +57,10 @@ the diagnostic. Command errors open a dismissible error page.
 Starting/Stopping/Restarting are shown immediately after the keypress. The UI
 does not claim completion until a fresh systemd snapshot, taken after command
 acceptance, reports a stable state with no queued job. An older scan cannot
-overwrite a pending transition. A state that cannot be confirmed within two
-minutes produces a diagnostic; it does not lock the whole interface.
+overwrite a pending transition. Services does not impose its own deadline on
+an accepted lifecycle job. A slow stop remains Stopping while systemd reports
+it in progress, even beyond two minutes. Systemd uses the timeout configured
+by the service itself. Other rows and U Refresh remain available.
 
 ## Background scanning
 
@@ -73,14 +76,26 @@ read. Unchanged catalogs do not trigger another dpkg search or a full pass over
 all installed package file lists. An explicit U refresh bypasses the cache.
 Privilege checks before actions always rebuild the catalog independently.
 
-Read commands have a **two-second timeout**, with an overall **2.5-second budget
-per systemd scope** and a **three-second catalog budget** for subprocesses and
-file-list processing. The system and user scopes are queried in parallel.
+Service-state reads allow **30 seconds per command**, and package-catalog
+queries allow **60 seconds each**. There is no short shared deadline across a
+scope's queries or the catalog scan. A read timeout identifies the command that
+did not respond; it does not mean the service has failed to start or stop.
+
 Lifecycle commands use systemctl's `--no-block`: enqueue the operation, then
 observe the real transition rather than waiting synchronously for it to finish.
-The interface has separate command workers, so a delayed background read cannot
-hold service actions in the same queue. These bounds do not guarantee a service
-itself will start or stop within that time; systemd controls its lifecycle.
+The command submission/configuration step allows 60 seconds; this is separate
+from the service's running or stopping time. The privileged helper has no
+additional outer cutoff that could interrupt its own validation. Its individual
+read and command steps retain their respective response timeouts.
+
+The system and user scopes are queried in parallel. Inspection and command
+workers are separate, so a delayed background read does not hold service actions
+in the same queue. Pressing **U Refresh** cancels an outstanding read-only
+inspection, discards its result, and starts a fresh forced scan. Repeated presses
+coalesce instead of creating overlapping scans. Refresh never cancels service
+commands or systemd jobs. Successful forced refresh clears older diagnostics;
+new read failures remain available in error details. Closing Services also
+cancels its read-only inspection instead of waiting for a long read timeout.
 
 No network access, telemetry, recordings or Services autostart daemon is used.
 
@@ -168,12 +183,13 @@ python3 build_deb.py
 ```
 
 Previews use **demo data** and never inspect or control actual services. The
-builder creates a `.deb` and `Services-0.2.0.zip` using Python and Pillow, also
+builder creates a `.deb` and `Services-0.2.1.zip` using Python and Pillow, also
 on macOS without dpkg-deb. Tests cover ownership filtering, privilege checks,
-nonblocking actions, timeout budgets, catalog caching, transitions, stale scan
-results, continued input during a blocked read, polling and rendering.
+nonblocking actions, slow reads and stops, catalog caching, transitions, stale
+scan results, forced refresh from errors, read cancellation, continued input
+during a blocked read, polling and rendering.
 
-Version 0.1.0 was reported working on the user's Cardputer Zero. Version 0.2.0
+Version 0.1.0 was reported working on the user's Cardputer Zero. Version 0.2.1
 has been tested locally with simulated services; the updated build still needs
 validation on the real device. No connected device was available for this update.
 

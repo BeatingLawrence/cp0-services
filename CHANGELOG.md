@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+- Replace two-second read timeouts with 30-second state reads and 60-second catalog queries.
+- Remove shared 2.5/3-second scan deadlines and the extra outer helper cutoff.
+- Leave service lifecycle timing to systemd instead of expiring UI transitions after two minutes.
+- Add U Refresh to the compact footer and make it work from error details.
+- Force refresh cancels only the current read, discards its result and rebuilds the catalog.
+- Coalesce repeated refresh requests and preserve pending service operations.
+- Cancel read-only inspection on exit and include the command name in timeout diagnostics.
+- Clear old diagnostics after a successful forced refresh.
+
 ## 0.2.0
 
 - Use English throughout the UI, CLI, diagnostics, documentation and previews.

@@ -2,6 +2,8 @@
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Event
 import configparser
 import json
 import os
@@ -9,11 +11,10 @@ import re
 import subprocess
 import time
 
-VERSION = '0.2.0'
-READ_TIMEOUT = 2.0
-CATALOG_TIMEOUT = 3.0
-SCOPE_TIMEOUT = 2.5
-ACTION_TIMEOUT = 15
+VERSION = '0.2.1'
+READ_TIMEOUT = 30.0
+CATALOG_TIMEOUT = 60.0
+ACTION_TIMEOUT = 60.0
 SYSTEMCTL = '/usr/bin/systemctl'
 HELPER = '/usr/lib/cp0-services/control'
 PROTECTED = {'applaunch.service', 'cp0-services.service'}
@@ -29,27 +30,59 @@ class ServiceError(RuntimeError):
     pass
 
 
-def run(argv, timeout=READ_TIMEOUT):
+class ScanCancelled(ServiceError):
+    pass
+
+
+def command_label(argv):
+    program = Path(argv[0]).name
+    operations = ('show', 'list-units', 'list-unit-files', 'start', 'stop',
+                  'restart', 'enable', 'disable', '-W', '-S')
+    operation = next((arg for arg in argv[1:] if arg in operations), '')
+    scope = ' --user' if '--user' in argv else ''
+    return (program + scope + ' ' + operation).strip()
+
+
+def run(argv, timeout=READ_TIMEOUT, cancel_event=None):
     env = os.environ.copy()
     env.update(ENV)
     try:
-        result = subprocess.run(argv, capture_output=True, text=True,
-                                errors='replace', timeout=timeout, env=env)
+        if cancel_event is None:
+            result = subprocess.run(argv, capture_output=True, text=True,
+                                    errors='replace', timeout=timeout, env=env)
+        else:
+            # Only read workers receive a cancellation event. Killing this
+            # subprocess cancels an inspection, never a service or its job.
+            if cancel_event.is_set():
+                raise ScanCancelled('Refresh cancelled.')
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, errors='replace', env=env) as process:
+                try:
+                    while True:
+                        if cancel_event.is_set():
+                            raise ScanCancelled('Refresh cancelled.')
+                        remaining = deadline - time.monotonic() if deadline is not None else 0.1
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        try:
+                            stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                            result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
     except subprocess.TimeoutExpired as e:
-        raise ServiceError(f'Command timed out after {timeout:g}s. Refresh the service state before retrying.') from e
+        raise ServiceError(f'{command_label(argv)} timed out after {timeout:g}s. Press U to refresh.') from e
     except OSError as e:
         raise ServiceError(str(e)) from e
     if result.returncode:
         message = result.stderr.strip() or result.stdout.strip()
         raise ServiceError(message or f'Command failed ({result.returncode})')
     return result.stdout
-
-
-def bounded(runner, argv, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ServiceError('Service scan timed out.')
-    return runner(argv, timeout=min(READ_TIMEOUT, remaining))
 
 
 def unit_valid(name):
@@ -120,14 +153,13 @@ class PackageIndex:
         if not any(desktop_dir.glob('*.desktop')):
             self.apps, self.units, self._stamp = {}, {}, stamp
             return self
-        deadline = time.monotonic() + CATALOG_TIMEOUT
-        output = bounded(self.runner, ['/usr/bin/dpkg-query', '-W',
-                              '-f=${binary:Package}\t${db:Status-Status}\n'], deadline)
+        output = self.runner(['/usr/bin/dpkg-query', '-W',
+                              '-f=${binary:Package}\t${db:Status-Status}\n'], timeout=CATALOG_TIMEOUT)
         installed = {p for line in output.splitlines()
                      for p, sep, state in [line.partition('\t')]
                      if sep and state == 'installed'}
-        ownership = bounded(self.runner, ['/usr/bin/dpkg-query', '-S', '--',
-                            '/usr/share/APPLaunch/applications/*.desktop'], deadline)
+        ownership = self.runner(['/usr/bin/dpkg-query', '-S', '--',
+                            '/usr/share/APPLaunch/applications/*.desktop'], timeout=CATALOG_TIMEOUT)
         candidates = set()
         for line in ownership.splitlines():
             owners, sep, path = line.partition(': ')
@@ -136,8 +168,6 @@ class PackageIndex:
         apps, units = {}, {}
         info = self.root / 'var/lib/dpkg/info'
         for package in sorted(candidates & installed):
-            if time.monotonic() >= deadline:
-                raise ServiceError('App catalog scan timed out.')
             if package.split(':')[0] in ('cp0-services', 'applaunch', 'm5stack-applaunch'):
                 continue
             listing = info / (package + '.list')
@@ -304,32 +334,40 @@ def ctl(scope):
 class Manager:
     def __init__(self, index=None, runner=run):
         self.runner = runner
-        self.index = index or PackageIndex(runner=runner)
+        self._scan_cancel = Event()
+        self.reader = partial(run, cancel_event=self._scan_cancel) if runner is run else runner
+        self.index = index or PackageIndex(runner=self.reader)
         self.warnings = []
         self.app_count = 0
 
-    def _records(self, scope, names, deadline=None):
-        deadline = deadline or (time.monotonic() + SCOPE_TIMEOUT)
+    def cancel_scan(self):
+        self._scan_cancel.set()
+
+    def prepare_scan(self):
+        # Called before the worker is submitted, so an immediate refresh/exit
+        # cannot have its cancellation cleared later by a queued scan.
+        self._scan_cancel.clear()
+
+    def _records(self, scope, names):
         records = []
         for offset in range(0, len(names), 64):
-            records.extend(parse_show(bounded(self.runner, ctl(scope) + [
+            records.extend(parse_show(self.reader(ctl(scope) + [
                 'show', '--all', '--property=' + ','.join(PROPERTIES), '--',
-                *names[offset:offset + 64]], deadline)))
+                *names[offset:offset + 64]], timeout=READ_TIMEOUT)))
         return records
 
     def _scope_services(self, scope):
         owned = {name for s, name in self.index.units if s == scope}
         if not owned:
             return []
-        deadline = time.monotonic() + SCOPE_TIMEOUT
         names = {name for name in owned if not name.endswith('@.service')}
         templates = {name for name in owned if name.endswith('@.service')}
         if templates:
             patterns = sorted(name.replace('@.service', '@*.service') for name in templates)
             # Include active and inactive concrete instances; never query all OS units.
             for verb in ('list-units', 'list-unit-files'):
-                listing = bounded(self.runner, ctl(scope) + [verb, '--all', '--plain',
-                    '--no-legend', '--type=service', '--', *patterns], deadline)
+                listing = self.reader(ctl(scope) + [verb, '--all', '--plain',
+                    '--no-legend', '--type=service', '--', *patterns], timeout=READ_TIMEOUT)
                 for line in listing.splitlines():
                     words = line.split()
                     if words:
@@ -339,7 +377,7 @@ class Manager:
                             if not name.endswith('@.service'):
                                 names.add(name)
         services = {}
-        for rec in self._records(scope, sorted(names), deadline):
+        for rec in self._records(scope, sorted(names)):
             name = rec.get('Id', '')
             fragment = rec.get('FragmentPath', '')
             app = self.index.owner(scope, name, fragment)
@@ -427,7 +465,7 @@ class Manager:
             # The root helper repeats ownership checks independently. It never
             # accepts paths, commands or package data from the caller.
             return self.runner(['/usr/bin/sudo', '-n', '--', HELPER,
-                                action, scope, name], timeout=25)
+                                action, scope, name], timeout=None)
         # Keep action validation separate from the background reader's index.
         worker = Manager(PackageIndex(self.index.root, self.runner), self.runner)
         return worker.local_action(action, scope, name)

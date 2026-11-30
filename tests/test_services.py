@@ -4,11 +4,11 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from services_backend import (PackageIndex, Manager, ServiceError, Service, ScanResult, SYSTEMCTL,
-                              HELPER, helper_main, boot_label, parse_show, run, READ_TIMEOUT)
+                              HELPER, helper_main, boot_label, parse_show, run, READ_TIMEOUT, CATALOG_TIMEOUT, ScanCancelled)
 from services import UI, DEMO, PendingAction, REFRESH_INTERVAL
 from dataclasses import replace
 from threading import Event
@@ -261,27 +261,82 @@ class BackendTests(unittest.TestCase):
             self.manager.discover()
         self.assertEqual([p for p in read if p.endswith('.list')], ['store-app:arm64.list'])
 
-    def test_scan_read_timeout_and_total_scope_budget(self):
+    def test_slow_reads_have_no_short_shared_scope_deadline(self):
         self.fx.package('workers', ['/usr/lib/systemd/system/job@.service'])
         self.index.refresh()
         elapsed = [0.0]
         timeouts = []
-        def limited(args, timeout):
+        def slow_read(args, timeout):
             timeouts.append(timeout)
-            elapsed[0] += 1.4
+            elapsed[0] += 20
             return self.fx.run(args, timeout)
-        self.manager.runner = limited
+        self.manager.reader = slow_read
         with patch('services_backend.time.monotonic', side_effect=lambda: elapsed[0]):
-            with self.assertRaisesRegex(ServiceError, 'scan timed out'):
-                self.manager._scope_services('system')
-        self.assertEqual(len(timeouts), 2)
-        self.assertLessEqual(max(timeouts), READ_TIMEOUT)
-        self.assertLess(timeouts[-1], timeouts[0])
+            services = self.manager._scope_services('system')
+        self.assertEqual([s.name for s in services], ['worker.service'])
+        self.assertEqual(timeouts, [30, 30, 30])
+        self.assertEqual(elapsed[0], 60)
 
-    def test_scan_timeouts_are_reported_in_english(self):
-        with patch('services_backend.subprocess.run', side_effect=subprocess.TimeoutExpired(['systemctl'], 2)):
-            with self.assertRaisesRegex(ServiceError, 'timed out after 2s'):
-                run(['systemctl'], timeout=2)
+    def test_slow_catalog_commands_have_independent_sixty_second_limits(self):
+        elapsed = [0.0]
+        timeouts = []
+        def slow_catalog(args, timeout):
+            timeouts.append(timeout)
+            elapsed[0] += 40
+            return self.fx.run(args, timeout)
+        self.index.runner = slow_catalog
+        with patch('services_backend.time.monotonic', side_effect=lambda: elapsed[0]):
+            self.index.refresh()
+        self.assertIn('store-app:arm64', self.index.apps)
+        self.assertEqual(timeouts, [60, 60])
+
+    def test_action_helper_is_not_cut_off_before_its_internal_checks_finish(self):
+        calls = []
+        def capture(args, timeout):
+            calls.append((args, timeout))
+            return ''
+        manager = Manager(runner=capture)
+        manager.cancel_scan()
+        with patch('os.geteuid', return_value=1000):
+            manager.action('stop', 'system', 'worker.service')
+        self.assertEqual(calls[0][0][-3:], ['stop', 'system', 'worker.service'])
+        self.assertIsNone(calls[0][1])
+
+    def test_scan_timeout_identifies_the_command_and_refresh_key(self):
+        self.assertEqual(READ_TIMEOUT, 30)
+        self.assertEqual(CATALOG_TIMEOUT, 60)
+        with patch('services_backend.subprocess.run', side_effect=subprocess.TimeoutExpired(['systemctl'], 30)):
+            with self.assertRaisesRegex(ServiceError, r'systemctl --user show timed out after 30s.*Press U'):
+                run([SYSTEMCTL, '--user', 'show', '--', 'worker.service'])
+
+    def test_cancel_read_terminates_only_the_inspection_process(self):
+        cancelled, started = Event(), Event()
+        processes = []
+        real_popen = subprocess.Popen
+        def spawn(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            started.set()
+            return process
+        with ThreadPoolExecutor(max_workers=1) as pool, patch('services_backend.subprocess.Popen', side_effect=spawn):
+            future = pool.submit(run, [sys.executable, '-c', 'import time; time.sleep(20)'], 30, cancelled)
+            try:
+                self.assertTrue(started.wait(2))
+                cancelled.set()
+                with self.assertRaises(ScanCancelled):
+                    future.result(timeout=2)
+                self.assertIsNotNone(processes[0].poll())
+            finally:
+                cancelled.set()
+
+    def test_cancelled_scan_does_not_clear_its_own_cancellation(self):
+        manager = Manager()
+        manager.prepare_scan()
+        manager.cancel_scan()
+        with self.assertRaises(ScanCancelled):
+            manager.reader([sys.executable, '-c', 'raise SystemExit(99)'])
+        manager.prepare_scan()
+        self.assertEqual(manager.reader([sys.executable, '-c', 'print("ready")']).strip(), 'ready')
 
 
 
@@ -461,16 +516,60 @@ class UITests(unittest.TestCase):
         self.assertNotIn(DEMO[0].key, self.ui.pending)
         self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
 
-    def test_unconfirmed_transition_expires_without_blocking_navigation(self):
+    def test_slow_stop_is_not_failed_by_an_app_lifecycle_deadline(self):
         self.ui.key('KEY_S')
         self.accept_action()
-        self.clock.now += 121
-        self.ui.tick()
-        self.assertNotIn(DEMO[0].key, self.ui.pending)
-        self.assertIn('could not be confirmed', self.ui.errors[0])
-        self.ui.key('KEY_ESC')
+        self.clock.now += 181
+        stopping = replace(DEMO[0], active='deactivating', sub='stop-sigterm', job='42')
+        self.scan([stopping, *DEMO[1:]])
+        self.assertIn(DEMO[0].key, self.ui.pending)
+        self.assertEqual(self.ui.display_status(stopping), 'Stopping')
+        self.assertFalse(self.ui.errors)
         self.ui.key('KEY_X')
-        self.assertEqual(self.ui.current.key, DEMO[1].key)
+        self.assertNotEqual(self.ui.current.key, DEMO[0].key)
+        stopped = replace(DEMO[0], active='inactive', sub='dead', pid=0, job='0')
+        self.scan([stopped, *DEMO[1:]])
+        self.assertNotIn(DEMO[0].key, self.ui.pending)
+        self.assertEqual(self.ui.display_status(stopped), 'Stopped')
+
+    def test_forced_refresh_is_available_from_error_page_and_clears_old_error_on_success(self):
+        self.ui._error('Old timeout')
+        self.ui.key('KEY_U')
+        self.assertEqual(self.ui.page, 'list')
+        self.assertTrue(self.ui.scan_executor.jobs[-1][1][0])
+        revision = self.ui.revision
+        self.ui.scan_future.set_result(ScanResult(DEMO))
+        self.ui.tick()
+        self.assertFalse(self.ui.errors)
+        self.assertEqual(self.ui.last_failure, '')
+        self.assertGreater(self.ui.revision, revision)
+
+    def test_forced_refresh_cancels_only_old_scan_and_rebuilds_catalog(self):
+        self.ui.refresh()
+        old_future = self.ui.scan_future
+        self.ui.key('KEY_R')
+        action_future = self.ui.pending[DEMO[0].key].future
+        before = list(self.ui.services)
+        self.ui.key('KEY_U')
+        self.ui.key('KEY_U')
+        self.assertTrue(self.ui.manager._scan_cancel.is_set())
+        self.assertFalse(action_future.cancelled())
+        old_future.set_result(ScanResult([], ('Cancelled read',), frozenset(('system', 'user'))))
+        self.ui.tick()
+        self.assertEqual(self.ui.services, before)
+        self.assertFalse(self.ui.errors)
+        self.assertFalse(self.ui.manager._scan_cancel.is_set())
+        self.assertEqual(len(self.ui.scan_executor.jobs), 2)
+        self.assertTrue(self.ui.scan_executor.jobs[-1][1][0])
+        self.assertIn(DEMO[0].key, self.ui.pending)
+        self.assertFalse(action_future.cancelled())
+
+    def test_failed_forced_refresh_preserves_actual_diagnostics(self):
+        self.ui.key('KEY_U')
+        self.ui.scan_future.set_result(ScanResult([], ('systemctl show timed out after 30s',), frozenset(('system', 'user'))))
+        self.ui.tick()
+        self.assertIn('30s', self.ui.errors[0])
+        self.assertTrue(all(s.stale for s in self.ui.services))
 
     def test_refresh_preserves_selection_and_handles_removal(self):
         self.ui.selected = 1
@@ -504,7 +603,7 @@ class UITests(unittest.TestCase):
         labels = [text for _, text in drawn]
         self.assertTrue(all(s.app in labels for s in DEMO))
         footer = [text for (_, y), text in drawn if y > 152]
-        self.assertEqual(footer, ['S Start/Stop   R Restart   B Boot'])
+        self.assertEqual(footer, ['S Start/Stop   R Restart   B Boot   U Refresh'])
         self.assertFalse(any('scan' in text.lower() or 'wait' in text.lower() for text in labels))
 
     def test_render_all_pages_at_native_resolution(self):
