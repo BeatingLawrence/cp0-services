@@ -2,6 +2,8 @@
 """Services: keyboard-first 320 x 170 framebuffer app for Cardputer Zero."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from functools import lru_cache
 import ctypes as C
 import os
 from pathlib import Path
@@ -10,9 +12,12 @@ import signal
 import struct
 import time
 
-from services_backend import Manager, Service, ServiceError, VERSION, service_json
+from services_backend import Manager, Service, ServiceError, ScanResult, VERSION, service_json
 
 ESC_HOLD = 1.0
+REFRESH_INTERVAL = 5.0
+TRANSITION_TIMEOUT = 120.0
+VISIBLE_ROWS = 4
 DEMO = [
     Service('system', 'filesync.service', 'example-filesync', 'File Sync',
             'active', 'running', 'enabled', 1432, 'File synchronization'),
@@ -25,6 +30,7 @@ DEMO = [
 ]
 
 
+@lru_cache(maxsize=8)
 def font(size, bold=False):
     from PIL import ImageFont
     names = [
@@ -38,29 +44,41 @@ def font(size, bold=False):
     return ImageFont.load_default(size=size)
 
 
+@dataclass
+class PendingAction:
+    action: str
+    service: Service
+    future: object
+    requested_at: float
+    accepted_epoch: int = -1
+
+
 class UI:
-    def __init__(self, manager=None, demo=False):
+    def __init__(self, manager=None, demo=False, clock=time.monotonic):
         self.manager = manager or Manager()
         self.demo = demo
+        self.clock = clock
         self.services = list(DEMO) if demo else []
         self.selected = 0
         self.page = 'list'
-        self.confirm = None
-        self.yes = False
-        self.notice = 'Esempio: dati simulati' if demo else 'Ricerca servizi delle app...'
         self.errors = []
+        self.scan_warnings = ()
         self.last_failure = ''
         self.error_page = 0
         self.quit = False
         self.esc_since = None
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        self.future = None
-        self.operation = ''
-        self.last_refresh = 0
-        self.last_packages = 0
+        self.scan_executor = ThreadPoolExecutor(max_workers=1)
+        self.action_executor = ThreadPoolExecutor(max_workers=2)
+        self.scan_future = None
+        self.scan_epoch = 0
+        self.epoch = 0
+        self.pending = {}
+        self.next_scan_at = 0.0
+        self.loaded = demo
         self.revision = 0
+        self.force_scan = False
         if not demo:
-            self.refresh(True)
+            self.refresh()
 
     @property
     def current(self):
@@ -68,123 +86,159 @@ class UI:
             return self.services[min(self.selected, len(self.services) - 1)]
         return None
 
-    @property
-    def busy(self):
-        return self.future is not None
-
-    def refresh(self, packages=False):
-        if self.busy or self.demo:
+    def refresh(self, force=False):
+        if self.demo:
             return
-        self.operation = 'refresh'
-        self.future = self.executor.submit(self.manager.discover, packages)
-        self.last_refresh = time.monotonic()
-        if packages:
-            self.last_packages = self.last_refresh
+        self.force_scan = self.force_scan or force
+        if self.scan_future is not None:
+            return
+        self.scan_epoch = self.epoch
+        self.scan_future = self.scan_executor.submit(self.manager.scan, self.force_scan)
+        self.force_scan = False
+        self.next_scan_at = self.clock() + REFRESH_INTERVAL
+
+    def _error(self, message):
+        self.last_failure = message
+        self.errors = [message, *self.scan_warnings]
+        self.error_page = 0
+        self.page = 'errors'
+        self.revision += 1
+
+    def _apply_scan(self, result, epoch):
+        key = self.current.key if self.current else None
+        before = (self.services, self.scan_warnings, self.loaded)
+        services = {s.key: s for s in result.services}
+        # Preserve failed scopes as unknown instead of dropping rows or claiming
+        # that a service stopped when its manager is temporarily unreachable.
+        for old in self.services:
+            if old.scope in result.failed_scopes:
+                services[old.key] = replace(old, stale=True)
+        self.services = sorted(services.values(), key=lambda s: (s.app.casefold(), s.name, s.scope))
+        self.selected = next((i for i, s in enumerate(self.services) if s.key == key),
+                             min(self.selected, max(0, len(self.services) - 1)))
+        self.loaded = True
+        self.scan_warnings = result.warnings
+        self.errors = ([self.last_failure] if self.last_failure else []) + list(result.warnings)
+        if before != (self.services, self.scan_warnings, self.loaded):
+            self.revision += 1
+        for key, pending in list(self.pending.items()):
+            # A scan already in flight when a command was sent cannot confirm
+            # its result. Only accept snapshots started after command acceptance.
+            if pending.accepted_epoch < 0 or epoch < pending.accepted_epoch:
+                continue
+            if pending.service.scope in result.failed_scopes:
+                continue
+            svc = services.get(key)
+            if svc is None:
+                del self.pending[key]
+                self._error(pending.service.name + ': the service is no longer available.')
+            elif pending.action in ('enable', 'disable'):
+                expected = 'enabled' if pending.action == 'enable' else 'disabled'
+                del self.pending[key]
+                self.revision += 1
+                if svc.boot != expected:
+                    self._error(svc.name + ': autostart is ' + (svc.boot or 'unknown') + '.')
+            elif not svc.changing and svc.active in ('active', 'inactive', 'failed'):
+                del self.pending[key]
+                self.revision += 1
 
     def tick(self, now=None):
-        now = time.monotonic() if now is None else now
+        now = self.clock() if now is None else now
         if self.esc_since is not None and now - self.esc_since >= ESC_HOLD:
-            if self.busy and self.operation != 'refresh':
-                self.notice = 'Operazione in corso, attendi...'
-            else:
-                self.quit = True
-        if self.future is not None and self.future.done():
-            key = self.current.key if self.current else None
-            operation = self.operation
-            try:
-                self.services = self.future.result()
-                if operation != 'refresh':
-                    self.last_failure = ''
-                self.errors = ([self.last_failure] if self.last_failure else []) + list(self.manager.warnings)
-                self.selected = next((i for i, s in enumerate(self.services) if s.key == key),
-                                     min(self.selected, max(0, len(self.services) - 1)))
-                if operation == 'refresh':
-                    if self.errors:
-                        self.notice = 'Lettura incompleta: I per diagnostica'
-                    elif not self.services:
-                        self.notice = 'Nessun servizio nelle app installate'
-                    elif self.notice.startswith(('Ricerca', 'Lettura', 'Nessun')):
-                        self.notice = 'Stato aggiornato ogni 2 secondi'
+            self.quit = True
+        # Collect command results before scan results so an older snapshot cannot
+        # overwrite the transition as soon as the command has been enqueued.
+        for key, pending in list(self.pending.items()):
+            future = pending.future
+            if future is not None and future.done():
+                try:
+                    future.result()
+                except Exception as exc:
+                    del self.pending[key]
+                    self._error(pending.service.name + ': ' + str(exc))
                 else:
-                    self.notice = operation + ': comando completato'
-            except Exception as e:
-                self.last_failure = str(e)
-                self.errors = [self.last_failure]
-                self.notice = 'Errore: I per leggere il dettaglio'
-            finally:
-                self.future = None
+                    pending.future = None
+                    self.epoch += 1
+                    pending.accepted_epoch = self.epoch
+                    self.next_scan_at = now
                 self.revision += 1
-                self.last_refresh = now
-        if not self.demo and not self.busy and not self.confirm and now - self.last_refresh >= 2:
-            self.refresh(now - self.last_packages >= 30)
+            elif pending.accepted_epoch >= 0 and now - pending.requested_at >= TRANSITION_TIMEOUT:
+                del self.pending[key]
+                self._error(pending.service.name + ': state could not be confirmed. Refresh before retrying.')
+        if self.scan_future is not None and self.scan_future.done():
+            future, epoch = self.scan_future, self.scan_epoch
+            self.scan_future = None
+            try:
+                result = future.result()
+            except Exception as exc:
+                result = ScanResult([], (str(exc),), frozenset(('system', 'user')))
+            self._apply_scan(result, epoch)
+            self.next_scan_at = now if epoch < self.epoch or self.force_scan else max(self.next_scan_at, now)
+        if not self.demo and not self.quit and self.scan_future is None and now >= self.next_scan_at:
+            self.refresh()
 
     def escape_event(self, value, now=None):
-        now = time.monotonic() if now is None else now
+        now = self.clock() if now is None else now
         if value == 1 and self.esc_since is None:
             self.esc_since = now
         elif value == 0 and self.esc_since is not None:
-            self.tick(now)
+            if now - self.esc_since >= ESC_HOLD:
+                self.quit = True
             self.esc_since = None
             if not self.quit:
                 self.key('KEY_ESC')
 
     def request(self, action):
         svc = self.current
-        if not svc or self.busy:
+        if not svc or svc.key in self.pending:
             return
-        if action in ('enable', 'disable') and not svc.boot_action:
-            self.notice = 'Boot non modificabile: ' + svc.boot_text
+        if self.demo:
+            return
+        if svc.stale:
+            self._error(svc.name + ': state unavailable. Refresh before sending a command.')
             return
         if svc.load == 'masked' or svc.boot.startswith('masked'):
-            self.notice = 'Servizio mascherato: serve un amministratore'
+            self._error(svc.name + ': this service is masked. An administrator must unmask it first.')
             return
-        self.confirm = (action, svc)
-        self.yes = False
+        if action in ('enable', 'disable') and not svc.boot_action:
+            self._error(svc.name + ': autostart cannot be toggled (' + svc.boot_text + ').')
+            return
+        future = self.action_executor.submit(self.manager.action, action, svc.scope, svc.name)
+        self.pending[svc.key] = PendingAction(action, svc, future, self.clock())
+        self.last_failure = ''
+        self.errors = list(self.scan_warnings)
+        self.revision += 1
 
-    def perform(self, action, svc):
-        if self.demo:
-            self.notice = 'Anteprima: nessun comando eseguito'
-            return
-        self.operation = {'start': 'Avvio', 'stop': 'Stop', 'restart': 'Riavvio',
-                          'enable': 'Boot abilitato', 'disable': 'Boot disabilitato'}[action]
-        self.notice = self.operation + ' in corso...'
-        def work():
-            self.manager.action(action, svc.scope, svc.name)
-            return self.manager.discover(True)
-        self.future = self.executor.submit(work)
+    def display_status(self, svc):
+        pending = self.pending.get(svc.key)
+        if pending:
+            return {'start': 'Starting', 'stop': 'Stopping', 'restart': 'Restarting'}.get(pending.action, svc.status)
+        return svc.status
+
+    def display_boot(self, svc):
+        pending = self.pending.get(svc.key)
+        if pending and pending.action in ('enable', 'disable'):
+            return 'On...' if pending.action == 'enable' else 'Off...'
+        return svc.boot_text
 
     def key(self, key):
         key = {'KEY_F': 'KEY_UP', 'KEY_X': 'KEY_DOWN',
                'KEY_Z': 'KEY_LEFT', 'KEY_C': 'KEY_RIGHT'}.get(key, key)
         self.revision += 1
-        if self.confirm:
-            if key == 'KEY_ESC':
-                self.confirm = None
-            elif key in ('KEY_LEFT', 'KEY_RIGHT', 'KEY_TAB'):
-                self.yes = not self.yes
-            elif key == 'KEY_ENTER':
-                pending = self.confirm
-                self.confirm = None
-                if self.yes:
-                    self.perform(*pending)
-            return
         if key == 'KEY_ESC':
             self.page = 'list'
-            return
-        if key == 'KEY_H':
-            self.page = 'list' if self.page == 'help' else 'help'
             return
         if key == 'KEY_I':
             self.page = 'errors' if self.errors else 'detail'
             self.error_page = 0
             return
         if self.page == 'errors':
-            if key == 'KEY_DOWN':
+            if key == 'KEY_ENTER':
+                self.page = 'list'
+            elif key == 'KEY_DOWN':
                 self.error_page += 1
             elif key == 'KEY_UP':
                 self.error_page = max(0, self.error_page - 1)
-            return
-        if self.page == 'help':
             return
         if key == 'KEY_UP':
             self.selected = (self.selected - 1) % max(1, len(self.services))
@@ -193,22 +247,21 @@ class UI:
         elif key == 'KEY_ENTER':
             self.page = 'list' if self.page == 'detail' else 'detail'
         elif key == 'KEY_U':
-            self.refresh(True)
-        elif key in ('KEY_S', 'KEY_R', 'KEY_A'):
-            self.request({'KEY_S': 'stop', 'KEY_R': 'restart', 'KEY_A': 'start'}[key])
+            self.next_scan_at = self.clock()
+            self.refresh(force=True)
+        elif key == 'KEY_S' and self.current:
+            self.request('stop' if self.current.running else 'start')
+        elif key == 'KEY_R':
+            self.request('restart')
         elif key == 'KEY_B' and self.current:
-            action = self.current.boot_action
-            if action:
-                self.request(action)
-            else:
-                self.notice = 'Boot non modificabile: ' + self.current.boot_text
+            self.request(self.current.boot_action or 'enable')
 
     def render(self):
         from PIL import Image, ImageDraw
         im = Image.new('RGB', (320, 170), '#0e1721')
         d = ImageDraw.Draw(im)
         normal, small, bold = font(11), font(10), font(16, True)
-        muted, ink, green, yellow = '#91a4b7', '#eef5fa', '#5ce5b5', '#ffd28a'
+        muted, ink, green, yellow, red = '#91a4b7', '#eef5fa', '#5ce5b5', '#ffd28a', '#ff827a'
         def text(x, y, value, color=ink, face=normal):
             d.text((x, y), str(value), fill=color, font=face)
         def crop(value, width, face=normal):
@@ -218,24 +271,15 @@ class UI:
             while value and d.textlength(value + '…', font=face) > width:
                 value = value[:-1]
             return value + '…'
-        text(9, 4, 'Services', face=bold)
-        suffix = 'DEMO' if self.demo else ('ATTENDI' if self.busy else f'{len(self.services)} servizi')
-        text(310 - d.textlength(suffix, font=small), 10, suffix, green if not self.busy else yellow, small)
-        d.line((8, 28, 312, 28), fill='#293b4b')
-        if self.page == 'help':
-            for i, line in enumerate([
-                'F/X o frecce: seleziona  ENTER: dettagli',
-                'A: avvia  S: stop  R: riavvia',
-                'B: abilita/disabilita avvio automatico',
-                'U: aggiorna app  I: dettagli / errori',
-                'Boot SI/NO: configurazione persistente.',
-                'STATICO/INDIR.: attivato da altre unita.',
-                'Boot utente: alla sessione; al boot se linger.',
-                'Stop e Boot sono indipendenti.',
-            ]):
-                text(9, 33 + i * 12, line, ink if i < 4 else muted, small)
-        elif self.page == 'errors':
-            text(9, 32, 'DIAGNOSTICA', yellow)
+        text(9, 3, 'Services', face=bold)
+        suffix = 'DEMO' if self.demo else f'{len(self.services)} services'
+        right = 293 if self.errors else 310
+        text(right - d.textlength(suffix, font=small), 9, suffix, muted, small)
+        if self.errors:
+            text(303, 7, '!', red)
+        d.line((8, 26, 312, 26), fill='#293b4b')
+        if self.page == 'errors':
+            text(9, 30, 'Error details', red)
             wrapped = []
             for paragraph in '\n'.join(self.errors).splitlines():
                 line = ''
@@ -245,64 +289,55 @@ class UI:
                         line = ''
                     line += character
                 wrapped.append(line)
-            start = min(self.error_page, max(0, len(wrapped) - 7))
-            for i, line in enumerate(wrapped[start:start + 7]):
-                text(9, 49 + i * 11, line, ink, small)
-            text(9, 129, 'F/X scorri  ESC torna alla lista', muted, small)
+            start = min(self.error_page, max(0, len(wrapped) - 8))
+            for i, line in enumerate(wrapped[start:start + 8]):
+                text(9, 48 + i * 12, line, ink, small)
         elif self.page == 'detail' and self.current:
             s = self.current
-            text(9, 32, crop(s.app, 301), green)
-            text(9, 47, crop(s.name, 301), face=small)
-            text(9, 62, crop('Pacchetto: ' + s.package, 301, small), muted, small)
-            text(9, 77, f'{"Sistema" if s.scope == "system" else "Utente"}   PID: {s.pid or "-"}   {s.status}', face=small)
-            text(9, 92, f'Boot: {s.boot_text} ({s.boot or "sconosciuto"})', yellow, small)
-            note = ('Sessione utente; al boot solo con linger' if s.scope == 'user'
-                    else 'Disabilitare il boot non ferma il servizio')
-            text(9, 107, note, muted, small)
-            text(9, 120, crop(('Attivato da: ' + s.triggers) if s.triggers else s.description, 301, small), muted, small)
-            text(9, 130, crop(self.notice, 301, small), yellow, small)
+            text(9, 31, crop(s.app, 301), green)
+            text(9, 49, crop(s.name, 301), face=small)
+            text(9, 65, crop('Package: ' + s.package, 301, small), muted, small)
+            text(9, 81, f'{s.scope.title()}   PID: {s.pid or "-"}   {self.display_status(s)}', face=small)
+            text(9, 97, f'Boot: {self.display_boot(s)} ({s.boot or "unknown"})', yellow, small)
+            note = ('User session; boot requires linger' if s.scope == 'user'
+                    else 'Boot changes do not start or stop the service')
+            text(9, 113, crop(note, 301, small), muted, small)
+            text(9, 129, crop(('Triggers: ' + s.triggers) if s.triggers else s.description, 301, small), muted, small)
         else:
-            text(9, 32, 'APP / SERVIZIO', muted, small)
-            text(187, 32, 'STATO', muted, small)
-            text(271, 32, 'BOOT', muted, small)
-            start = max(0, min(self.selected - 1, len(self.services) - 3))
-            for row, s in enumerate(self.services[start:start + 3]):
-                y = 47 + row * 26
+            text(9, 30, 'APP / SERVICE', muted, small)
+            text(179, 30, 'STATUS', muted, small)
+            text(272, 30, 'BOOT', muted, small)
+            start = max(0, min(self.selected - 1, len(self.services) - VISIBLE_ROWS))
+            for row, s in enumerate(self.services[start:start + VISIBLE_ROWS]):
+                y = 44 + row * 26
                 chosen = start + row == self.selected
                 if chosen:
                     d.rounded_rectangle((5, y - 1, 314, y + 24), 4, fill='#203c50')
-                text(10, y, crop(s.app, 166), green if chosen else ink)
-                text(10, y + 13, crop(s.name.removesuffix('.service'), 166, small), muted, small)
-                color = green if s.sub == 'running' else '#ff827a' if s.active == 'failed' else muted
-                text(187, y + 6, s.status, color, small)
-                text(268, y + 6, s.boot_text, yellow if s.boot == 'enabled' else muted, small)
+                text(10, y, crop(s.app, 159), green if chosen else ink)
+                text(10, y + 13, crop(s.name.removesuffix('.service'), 159, small), muted, small)
+                status = self.display_status(s)
+                color = yellow if status in ('Starting', 'Stopping', 'Restarting', 'Reloading') else (
+                    red if status == 'Failed' else green if status == 'Started' else muted)
+                text(179, y + 6, status, color, small)
+                text(269, y + 6, self.display_boot(s), yellow if s.boot == 'enabled' else muted, small)
             if not self.services:
-                text(9, 61, 'Ricerca...' if self.busy else 'Nessun servizio trovato', muted)
-                text(9, 81, 'Solo servizi delle app APPLaunch.', muted, small)
-                text(9, 95, 'Le app senza servizi non compaiono.', muted, small)
-            text(9, 127, crop(self.notice, 301, small), yellow, small)
-        d.line((8, 142, 312, 142), fill='#293b4b')
-        text(9, 145, 'F/X scegli  A avvia  S stop  R riavvia  B boot', face=small)
-        text(9, 157, 'ENTER dettagli  H guida  ESC lungo esce', muted, small)
-        if self.confirm:
-            action, s = self.confirm
-            labels = {'start': 'Avviare il servizio?', 'stop': 'Fermare il servizio?',
-                      'restart': 'Riavviare il servizio?', 'enable': 'Abilitare avvio al boot?',
-                      'disable': 'Disabilitare avvio al boot?'}
-            d.rounded_rectangle((12, 35, 308, 136), 7, fill='#182a3a', outline='#5ce5b5', width=1)
-            text(23, 44, labels[action], green)
-            text(23, 63, crop(s.app, 274))
-            text(23, 78, crop(s.name, 274, small), muted, small)
-            text(23, 93, 'Z/C scegli  ENTER conferma  ESC annulla', face=small)
-            for x, label, chosen in [(60, 'Annulla', not self.yes), (197, 'Conferma', self.yes)]:
-                if chosen:
-                    d.rounded_rectangle((x - 10, 112, x + 72, 131), 3, fill='#31576a')
-                text(x, 114, label, green if chosen else muted, small)
+                label = 'Loading services...' if not self.loaded else (
+                    'Service list unavailable' if self.errors else 'No app services found')
+                text(9, 64, label, muted)
+                text(9, 85, 'Only installed APPLaunch app services appear.', muted, small)
+                if self.errors:
+                    text(9, 107, 'Press I for error details.', red, small)
+        d.line((8, 152, 312, 152), fill='#293b4b')
+        if self.page == 'errors':
+            text(9, 156, 'F/X Scroll   Enter Close', muted, small)
+        else:
+            footer = 'S Start/Stop   R Restart   B Boot'
+            text((320 - d.textlength(footer, font=normal)) / 2, 155, footer)
         return im
 
     def close(self):
-        self.executor.shutdown(wait=True, cancel_futures=True)
-
+        self.scan_executor.shutdown(wait=True, cancel_futures=True)
+        self.action_executor.shutdown(wait=True, cancel_futures=True)
 
 class Fix(C.Structure):
     _fields_ = [('id', C.c_char * 16), ('smem_start', C.c_ulong),
@@ -326,13 +361,13 @@ class FB:
             self.w, self.h = v[:2]
             self.x, self.y = v[4:6]
             if (self.w, self.h, v[6]) != (320, 170, 16) or tuple(v[8:17]) != (11, 5, 0, 5, 6, 0, 0, 5, 0):
-                raise ServiceError('LCD non supportato: richiesto 320x170 RGB565')
+                raise ServiceError('Unsupported LCD: 320x170 RGB565 required')
             buf = bytearray(C.sizeof(Fix))
             fcntl.ioctl(self.fd, 0x4602, buf, True)
             fix = Fix.from_buffer_copy(buf)
             self.stride = fix.line_length
             if self.stride < (self.x + self.w) * 2 or (self.y + self.h - 1) * self.stride + (self.x + self.w) * 2 > fix.smem_len:
-                raise ServiceError('Dimensioni framebuffer non valide')
+                raise ServiceError('Invalid framebuffer dimensions')
             self.mm = mmap.mmap(self.fd, fix.smem_len)
         except BaseException:
             self.close()
@@ -378,7 +413,7 @@ def keyboard(path=None):
         except OSError:
             continue
     if not candidates:
-        raise ServiceError('Tastiera non trovata; usa --keyboard /dev/input/eventN')
+        raise ServiceError('Keyboard not found; use --keyboard /dev/input/eventN')
     candidates.sort(key=lambda d: ('cardputer' not in d.name.lower() and 'picocalc' not in d.name.lower(), d.path))
     for dev in candidates[1:]:
         dev.close()
@@ -387,12 +422,12 @@ def keyboard(path=None):
 
 def main():
     import json
-    parser = argparse.ArgumentParser(description='Services per Cardputer Zero')
+    parser = argparse.ArgumentParser(description='Services for Cardputer Zero')
     parser.add_argument('--fb')
     parser.add_argument('--keyboard')
-    parser.add_argument('--list', action='store_true', help='Elenco JSON senza interfaccia')
-    parser.add_argument('--preview', type=Path, help='PNG con dati dimostrativi; nessun controllo di servizi')
-    parser.add_argument('--screen', choices=['list', 'detail', 'help', 'errors', 'confirm', 'empty'], default='list')
+    parser.add_argument('--list', action='store_true', help='List services as JSON without opening the UI')
+    parser.add_argument('--preview', type=Path, help='Render a PNG with demo data; never control real services')
+    parser.add_argument('--screen', choices=['list', 'detail', 'errors', 'transitions', 'empty'], default='list')
     args = parser.parse_args()
     if args.list:
         manager = Manager()
@@ -402,13 +437,14 @@ def main():
         return 1 if manager.warnings else 0
     ui = UI(demo=bool(args.preview))
     if args.preview:
-        ui.page = args.screen if args.screen in ('list', 'detail', 'help', 'errors') else 'list'
-        if args.screen == 'confirm':
-            ui.request('disable')
+        ui.page = args.screen if args.screen in ('list', 'detail', 'errors') else 'list'
+        if args.screen == 'transitions':
+            for svc, action in zip(ui.services, ('stop', 'start', 'restart')):
+                ui.pending[svc.key] = PendingAction(action, svc, None, ui.clock())
         if args.screen == 'empty':
             ui.services = []
-            ui.notice = 'Nessun servizio nelle app installate'
-        ui.errors = ['Esempio: permessi insufficienti. Il servizio non e stato modificato.']
+        if args.screen == 'errors':
+            ui.errors = ['example.service: Permission denied. The command could not be sent.']
         ui.render().save(args.preview)
         ui.close()
         return 0
@@ -426,7 +462,7 @@ def main():
         previous = None
         while not ui.quit:
             ui.tick()
-            state = (ui.revision, ui.busy, ui.notice)
+            state = ui.revision
             if state != previous:
                 fb.show(ui.render())
                 previous = state

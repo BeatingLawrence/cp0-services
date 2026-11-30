@@ -1,20 +1,26 @@
 """Package-scoped systemd discovery and control. No UI dependencies."""
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import configparser
 import json
 import os
 import re
 import subprocess
+import time
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
+READ_TIMEOUT = 2.0
+CATALOG_TIMEOUT = 3.0
+SCOPE_TIMEOUT = 2.5
+ACTION_TIMEOUT = 15
 SYSTEMCTL = '/usr/bin/systemctl'
 HELPER = '/usr/lib/cp0-services/control'
 PROTECTED = {'applaunch.service', 'cp0-services.service'}
 UNIT_RE = re.compile(r'[A-Za-z0-9_:@.\\-]+\.service\Z')
 PROPERTIES = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState',
               'UnitFileState', 'MainPID', 'Description', 'FragmentPath',
-              'ControlGroup', 'TriggeredBy', 'User')
+              'ControlGroup', 'TriggeredBy', 'User', 'Job')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C',
        'SYSTEMD_COLORS': '0', 'SYSTEMD_PAGER': 'cat'}
 
@@ -23,20 +29,27 @@ class ServiceError(RuntimeError):
     pass
 
 
-def run(argv, timeout=12):
+def run(argv, timeout=READ_TIMEOUT):
     env = os.environ.copy()
     env.update(ENV)
     try:
         result = subprocess.run(argv, capture_output=True, text=True,
                                 errors='replace', timeout=timeout, env=env)
     except subprocess.TimeoutExpired as e:
-        raise ServiceError('Tempo scaduto; aggiorna lo stato prima di riprovare.') from e
+        raise ServiceError(f'Command timed out after {timeout:g}s. Refresh the service state before retrying.') from e
     except OSError as e:
         raise ServiceError(str(e)) from e
     if result.returncode:
         message = result.stderr.strip() or result.stdout.strip()
-        raise ServiceError(message or f'Comando fallito ({result.returncode})')
+        raise ServiceError(message or f'Command failed ({result.returncode})')
     return result.stdout
+
+
+def bounded(runner, argv, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ServiceError('Service scan timed out.')
+    return runner(argv, timeout=min(READ_TIMEOUT, remaining))
 
 
 def unit_valid(name):
@@ -85,16 +98,46 @@ class PackageIndex:
         self.runner = runner
         self.apps = {}
         self.units = {}  # (scope, unit name) -> (App, package path)
+        self._stamp = None
 
-    def refresh(self):
-        output = self.runner(['/usr/bin/dpkg-query', '-W',
-                              '-f=${binary:Package}\t${db:Status-Status}\n'])
+    def fingerprint(self):
+        values = []
+        for path in ('var/lib/dpkg/status', 'var/lib/dpkg/info',
+                     'usr/share/APPLaunch/applications'):
+            try:
+                stat = (self.root / path).stat()
+                values.append((stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+            except FileNotFoundError:
+                values.append(None)
+        return tuple(values)
+
+    def refresh(self, force=False):
+        stamp = self.fingerprint()
+        if not force and stamp == self._stamp:
+            return self
+        # Find app packages first instead of reading every installed .list file.
+        desktop_dir = self.root / 'usr/share/APPLaunch/applications'
+        if not any(desktop_dir.glob('*.desktop')):
+            self.apps, self.units, self._stamp = {}, {}, stamp
+            return self
+        deadline = time.monotonic() + CATALOG_TIMEOUT
+        output = bounded(self.runner, ['/usr/bin/dpkg-query', '-W',
+                              '-f=${binary:Package}\t${db:Status-Status}\n'], deadline)
         installed = {p for line in output.splitlines()
                      for p, sep, state in [line.partition('\t')]
                      if sep and state == 'installed'}
+        ownership = bounded(self.runner, ['/usr/bin/dpkg-query', '-S', '--',
+                            '/usr/share/APPLaunch/applications/*.desktop'], deadline)
+        candidates = set()
+        for line in ownership.splitlines():
+            owners, sep, path = line.partition(': ')
+            if sep and str(Path(path).parent) == '/usr/share/APPLaunch/applications' and path.endswith('.desktop'):
+                candidates.update(p.strip() for p in owners.split(','))
         apps, units = {}, {}
         info = self.root / 'var/lib/dpkg/info'
-        for package in sorted(installed):
+        for package in sorted(candidates & installed):
+            if time.monotonic() >= deadline:
+                raise ServiceError('App catalog scan timed out.')
             if package.split(':')[0] in ('cp0-services', 'applaunch', 'm5stack-applaunch'):
                 continue
             listing = info / (package + '.list')
@@ -121,6 +164,7 @@ class PackageIndex:
                 if scope and unit_valid(name) and name.lower() not in PROTECTED:
                     units[(scope, name)] = (app, path)
         self.apps, self.units = apps, units
+        self._stamp = stamp
         return self
 
     def owner(self, scope, name, fragment):
@@ -157,22 +201,22 @@ class PackageIndex:
 
 
 def boot_label(state):
-    return {'enabled': 'SI', 'disabled': 'NO', 'enabled-runtime': 'TEMP',
-            'masked': 'BLOCC.', 'masked-runtime': 'BLOCC.T', 'static': 'STATICO',
-            'indirect': 'INDIR.', 'alias': 'ALIAS', 'linked': 'LINK',
-            'linked-runtime': 'LINK T', 'generated': 'GENER.',
-            'transient': 'TEMP'}.get(state, 'N/D')
+    return {'enabled': 'On', 'disabled': 'Off', 'enabled-runtime': 'Temp',
+            'masked': 'Masked', 'masked-runtime': 'Masked', 'static': 'Static',
+            'indirect': 'Indirect', 'alias': 'Alias', 'linked': 'Linked',
+            'linked-runtime': 'Temp', 'generated': 'Auto',
+            'transient': 'Temp'}.get(state, 'N/A')
 
 
 def active_label(active, sub):
     if sub == 'running':
-        return 'ATTIVO'
+        return 'Started'
     if active == 'failed':
-        return 'ERRORE'
+        return 'Failed'
     if active == 'active' and sub == 'exited':
-        return 'ESEGUITO'
-    return {'inactive': 'FERMO', 'activating': 'AVVIO', 'deactivating': 'STOP...',
-            'reloading': 'RICARICA', 'active': 'ATTIVO'}.get(active, 'N/D')
+        return 'Completed'
+    return {'inactive': 'Stopped', 'activating': 'Starting', 'deactivating': 'Stopping',
+            'reloading': 'Reloading', 'active': 'Started'}.get(active, 'Unknown')
 
 
 @dataclass(frozen=True)
@@ -190,6 +234,8 @@ class Service:
     triggers: str = ''
     cgroup: str = ''
     load: str = ''
+    job: str = ''
+    stale: bool = False
 
     @property
     def key(self):
@@ -197,14 +243,20 @@ class Service:
 
     @property
     def status(self):
+        if self.stale:
+            return 'Unknown'
         return active_label(self.active, self.sub)
 
     @property
     def boot_text(self):
+        if self.stale:
+            return '?'
         return boot_label(self.boot)
 
     @property
     def boot_action(self):
+        if self.stale:
+            return None
         if self.boot in ('enabled', 'enabled-runtime'):
             return 'disable'
         if self.boot == 'disabled':
@@ -214,6 +266,18 @@ class Service:
     @property
     def running(self):
         return self.active in ('active', 'activating', 'reloading', 'deactivating')
+
+    @property
+    def changing(self):
+        return (self.active in ('activating', 'deactivating', 'reloading') or
+                bool(self.job and self.job.split()[0] != '0'))
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    services: list
+    warnings: tuple = ()
+    failed_scopes: frozenset = frozenset()
 
 
 def parse_show(output):
@@ -233,7 +297,7 @@ def parse_show(output):
 
 def ctl(scope):
     if scope not in ('system', 'user'):
-        raise ServiceError('Ambito non valido')
+        raise ServiceError('Invalid service scope')
     return [SYSTEMCTL] + (['--user'] if scope == 'user' else []) + ['--no-pager', '--no-ask-password']
 
 
@@ -244,77 +308,100 @@ class Manager:
         self.warnings = []
         self.app_count = 0
 
-    def _records(self, scope, names):
+    def _records(self, scope, names, deadline=None):
+        deadline = deadline or (time.monotonic() + SCOPE_TIMEOUT)
         records = []
         for offset in range(0, len(names), 64):
-            records.extend(parse_show(self.runner(ctl(scope) + [
+            records.extend(parse_show(bounded(self.runner, ctl(scope) + [
                 'show', '--all', '--property=' + ','.join(PROPERTIES), '--',
-                *names[offset:offset + 64]])))
+                *names[offset:offset + 64]], deadline)))
         return records
 
-    def discover(self, refresh_packages=True):
-        if refresh_packages:
-            self.index.refresh()
-        self.warnings = []
-        self.app_count = len(self.index.apps)
+    def _scope_services(self, scope):
+        owned = {name for s, name in self.index.units if s == scope}
+        if not owned:
+            return []
+        deadline = time.monotonic() + SCOPE_TIMEOUT
+        names = {name for name in owned if not name.endswith('@.service')}
+        templates = {name for name in owned if name.endswith('@.service')}
+        if templates:
+            patterns = sorted(name.replace('@.service', '@*.service') for name in templates)
+            # Include active and inactive concrete instances; never query all OS units.
+            for verb in ('list-units', 'list-unit-files'):
+                listing = bounded(self.runner, ctl(scope) + [verb, '--all', '--plain',
+                    '--no-legend', '--type=service', '--', *patterns], deadline)
+                for line in listing.splitlines():
+                    words = line.split()
+                    if words:
+                        name = words[0]
+                        template = name.split('@', 1)[0] + '@.service'
+                        if unit_valid(name) and '@' in name and template in templates:
+                            if not name.endswith('@.service'):
+                                names.add(name)
         services = {}
-        for scope in ('system', 'user'):
-            owned = {name for s, name in self.index.units if s == scope}
-            if not owned:
+        for rec in self._records(scope, sorted(names), deadline):
+            name = rec.get('Id', '')
+            fragment = rec.get('FragmentPath', '')
+            app = self.index.owner(scope, name, fragment)
+            # Show masked package units without offering control or unmasking.
+            if not app and rec.get('LoadState') == 'masked' and name in owned:
+                app = self.index.units[(scope, name)][0]
+            if not app:
                 continue
-            names = {name for name in owned if not name.endswith('@.service')}
+            pid = rec.get('MainPID', '0')
+            svc = Service(scope, name, app.package, app.title,
+                rec.get('ActiveState', 'unknown'), rec.get('SubState', ''),
+                rec.get('UnitFileState', ''), int(pid) if pid.isdigit() else 0,
+                rec.get('Description', ''), fragment,
+                rec.get('TriggeredBy', ''), rec.get('ControlGroup', ''),
+                rec.get('LoadState', ''), rec.get('Job', ''))
+            services[svc.key] = svc
+        return list(services.values())
+
+    def discover(self, refresh_packages=True, force_packages=False):
+        self.warnings = []
+        self.failed_scopes = set()
+        if refresh_packages:
             try:
-                # Include inactive enabled instances as well as running ones.
-                if any('@.service' in n for n in owned):
-                    for verb in ('list-units', 'list-unit-files'):
-                        listing = self.runner(ctl(scope) + [verb, '--all', '--plain',
-                            '--no-legend', '--type=service'])
-                        for line in listing.splitlines():
-                            words = line.split()
-                            if words:
-                                name = words[0]
-                                template = name.split('@', 1)[0] + '@.service'
-                                if unit_valid(name) and '@' in name and template in owned:
-                                    if not name.endswith('@.service'):
-                                        names.add(name)
-                for rec in self._records(scope, sorted(names)):
-                    name = rec.get('Id', '')
-                    fragment = rec.get('FragmentPath', '')
-                    app = self.index.owner(scope, name, fragment)
-                    # Masked units have no package fragment loaded. Show them, but
-                    # offer no controls: unmask requires an administrator.
-                    if not app and rec.get('LoadState') == 'masked' and name in owned:
-                        app = self.index.units[(scope, name)][0]
-                    if not app:
-                        continue
-                    pid = rec.get('MainPID', '0')
-                    svc = Service(scope, name, app.package, app.title,
-                        rec.get('ActiveState', 'unknown'), rec.get('SubState', ''),
-                        rec.get('UnitFileState', ''), int(pid) if pid.isdigit() else 0,
-                        rec.get('Description', ''), fragment,
-                        rec.get('TriggeredBy', ''), rec.get('ControlGroup', ''),
-                        rec.get('LoadState', ''))
-                    services[svc.key] = svc
-            except ServiceError as e:
-                self.warnings.append(f'{scope}: {e}')
-        return sorted(services.values(), key=lambda s: (s.app.casefold(), s.name, s.scope))
+                self.index.refresh(force=force_packages)
+            except (ServiceError, OSError) as exc:
+                self.warnings.append('App catalog: ' + str(exc))
+                self.failed_scopes.update(('system', 'user'))
+                return []
+        self.app_count = len(self.index.apps)
+        services = []
+        # An unavailable user bus must not delay the system scope or vice versa.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {scope: pool.submit(self._scope_services, scope)
+                       for scope in ('system', 'user')}
+            for scope, future in futures.items():
+                try:
+                    services.extend(future.result())
+                except (ServiceError, OSError) as exc:
+                    self.failed_scopes.add(scope)
+                    self.warnings.append(f'{scope}: {exc}')
+        return sorted(services, key=lambda s: (s.app.casefold(), s.name, s.scope))
+
+    def scan(self, force_packages=False):
+        services = self.discover(force_packages=force_packages)
+        return ScanResult(services, tuple(self.warnings), frozenset(self.failed_scopes))
 
     def validate(self, action, scope, name):
         if action not in ('start', 'stop', 'restart', 'enable', 'disable'):
-            raise ServiceError('Azione non valida')
+            raise ServiceError('Invalid service action')
         if not unit_valid(name) or name.lower() in PROTECTED or name.endswith('@.service'):
-            raise ServiceError('Servizio non gestibile')
-        self.index.refresh()
+            raise ServiceError('This service cannot be managed')
+        self.index.refresh(force=True)
         recs = self._records(scope, [name])
         rec = next((r for r in recs if r.get('Id') == name), {})
         app = self.index.owner(scope, name, rec.get('FragmentPath', ''))
         if not app or rec.get('LoadState') != 'loaded':
-            raise ServiceError('Il servizio non appartiene a un’app installata o non è caricato')
+            raise ServiceError('The service is not loaded or does not belong to an installed app')
         if action in ('enable', 'disable'):
             state = rec.get('UnitFileState', '')
             allowed = ('disabled',) if action == 'enable' else ('enabled', 'enabled-runtime')
             if state not in allowed:
-                raise ServiceError('Avvio automatico non modificabile in questo stato: ' + state)
+                raise ServiceError('Autostart cannot be changed in this state: ' + state)
         return rec
 
     def local_action(self, action, scope, name):
@@ -323,16 +410,16 @@ class Manager:
         # A runtime enable needs its runtime links removed as well as the
         # persistent links. enable/disable never implicitly start/stop a unit.
         if action == 'disable' and rec.get('UnitFileState') == 'enabled-runtime':
-            self.runner(argv + ['--runtime', 'disable', '--', name], timeout=100)
-        output = self.runner(argv + [action, '--', name], timeout=100)
+            self.runner(argv + ['--runtime', 'disable', '--', name], timeout=ACTION_TIMEOUT)
+        output = self.runner(argv + (['--no-block'] if action in ('start', 'stop', 'restart') else []) + [action, '--', name], timeout=ACTION_TIMEOUT)
         if action in ('enable', 'disable'):
             records = self._records(scope, [name])
             state = next((r.get('UnitFileState', '') for r in records
                           if r.get('Id') == name), '')
             expected = 'enabled' if action == 'enable' else 'disabled'
             if state != expected:
-                raise ServiceError('Configurazione boot ancora ' + (state or 'sconosciuta') +
-                    '; potrebbe dipendere da un’abilitazione globale o da altre unità.')
+                raise ServiceError('Autostart is still ' + (state or 'unknown') +
+                    '; check global enablement or dependencies.')
         return output
 
     def action(self, action, scope, name):
@@ -340,8 +427,10 @@ class Manager:
             # The root helper repeats ownership checks independently. It never
             # accepts paths, commands or package data from the caller.
             return self.runner(['/usr/bin/sudo', '-n', '--', HELPER,
-                                action, scope, name], timeout=110)
-        return self.local_action(action, scope, name)
+                                action, scope, name], timeout=25)
+        # Keep action validation separate from the background reader's index.
+        worker = Manager(PackageIndex(self.index.root, self.runner), self.runner)
+        return worker.local_action(action, scope, name)
 
 
 def helper_main(argv=None):
@@ -349,7 +438,7 @@ def helper_main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
         if os.geteuid() != 0 or len(argv) != 3 or argv[1] != 'system':
-            raise ServiceError('Helper riservato ai servizi di sistema')
+            raise ServiceError('This helper only controls system services')
         # No caller-controlled D-Bus address, executable search path or systemd
         # environment is used across the privilege boundary.
         os.environ.clear()

@@ -72,6 +72,7 @@ Categories=System;Settings;
 StartupNotify=false
 ''')
     put('usr/share/doc/cp0-services/README.md', (HERE / 'README.md').read_bytes())
+    put('usr/share/doc/cp0-services/CHANGELOG.md', (HERE / 'CHANGELOG.md').read_bytes())
     put('usr/share/doc/cp0-services/copyright', '''Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Services
 Source: Local project
@@ -133,12 +134,14 @@ Description: Cardputer Zero app service manager
     print(output)
     zip_path = HERE / f'Services-{VERSION}.zip'
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in ('README.md', 'services.py', 'services_backend.py', 'build_deb.py', output.name):
+        for name in ('README.md', 'CHANGELOG.md', 'services.py', 'services_backend.py', 'build_deb.py', output.name):
             archive.write(HERE / name, name)
         for path in sorted((HERE / 'tests').glob('test_*.py')):
             archive.write(path, 'tests/' + path.name)
-        for path in sorted(HERE.glob('preview-*.png')):
-            archive.write(path, path.name)
+        for name in ('preview-list.png', 'preview-detail.png', 'preview-transitions.png', 'preview-errors.png', 'preview-empty.png'):
+            path = HERE / name
+            if path.exists():
+                archive.write(path, path.name)
     print(zip_path)
     return output
 

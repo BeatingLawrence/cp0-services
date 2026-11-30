@@ -7,9 +7,13 @@ from unittest.mock import patch
 from concurrent.futures import Future
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from services_backend import (PackageIndex, Manager, ServiceError, Service, SYSTEMCTL,
-                              HELPER, helper_main, boot_label, parse_show)
-from services import UI, DEMO
+from services_backend import (PackageIndex, Manager, ServiceError, Service, ScanResult, SYSTEMCTL,
+                              HELPER, helper_main, boot_label, parse_show, run, READ_TIMEOUT)
+from services import UI, DEMO, PendingAction, REFRESH_INTERVAL
+from dataclasses import replace
+from threading import Event
+import subprocess
+import time
 
 
 class Fixture:
@@ -49,6 +53,13 @@ class Fixture:
     def run(self, args, timeout=12):
         self.calls.append(args)
         if args[0].endswith('dpkg-query'):
+            if '-S' in args:
+                lines = []
+                for listing in (self.root / 'var/lib/dpkg/info').glob('*.list'):
+                    for path in listing.read_text().splitlines():
+                        if path.endswith('.desktop'):
+                            lines.append(listing.stem + ': ' + path)
+                return '\n'.join(lines)
             return ''.join(p + '\tinstalled\n' for p in self.packages)
         if args[0] != SYSTEMCTL:
             raise AssertionError(args)
@@ -106,7 +117,7 @@ class BackendTests(unittest.TestCase):
         self.fx.service('notifier.service', scope='user', ActiveState='inactive', SubState='dead', MainPID='0', UnitFileState='disabled')
         services = self.manager.discover()
         user = next(s for s in services if s.scope == 'user')
-        self.assertEqual((user.status, user.boot_text, user.boot_action), ('FERMO', 'NO', 'enable'))
+        self.assertEqual((user.status, user.boot_text, user.boot_action), ('Stopped', 'Off', 'enable'))
 
     def test_templates_include_concrete_inactive_instances(self):
         self.fx.package('workers', ['/usr/lib/systemd/system/job@.service'])
@@ -156,14 +167,14 @@ class BackendTests(unittest.TestCase):
     def test_enabled_runtime_is_not_reported_as_boot_enabled(self):
         rec = self.fx.records[('system', 'worker.service')]
         rec['UnitFileState'] = 'enabled-runtime'
-        self.assertEqual(self.manager.discover()[0].boot_text, 'TEMP')
+        self.assertEqual(self.manager.discover()[0].boot_text, 'Temp')
         self.manager.local_action('disable', 'system', 'worker.service')
         self.assertIn('--runtime', self.mutations()[0])
         self.assertEqual(len(self.mutations()), 2)
 
     def test_global_enable_does_not_report_disable_success(self):
         self.fx.keep_boot = True
-        with self.assertRaisesRegex(ServiceError, 'ancora enabled'):
+        with self.assertRaisesRegex(ServiceError, 'still enabled'):
             self.manager.local_action('disable', 'system', 'worker.service')
 
     def test_static_and_masked_are_not_toggleable(self):
@@ -174,7 +185,7 @@ class BackendTests(unittest.TestCase):
                 self.manager.local_action('enable', 'system', 'worker.service')
         rec.update(LoadState='masked', FragmentPath='/dev/null', UnitFileState='masked')
         service = self.manager.discover()[0]
-        self.assertEqual(service.boot_text, 'BLOCC.')
+        self.assertEqual(service.boot_text, 'Masked')
         self.assertIsNone(service.boot_action)
         with self.assertRaises(ServiceError):
             self.manager.local_action('start', 'system', 'worker.service')
@@ -222,40 +233,253 @@ class BackendTests(unittest.TestCase):
     def test_exited_oneshot_not_shown_as_running_process(self):
         rec = self.fx.records[('system', 'worker.service')]
         rec.update(ActiveState='active', SubState='exited', MainPID='0')
-        self.assertEqual(self.manager.discover()[0].status, 'ESEGUITO')
+        self.assertEqual(self.manager.discover()[0].status, 'Completed')
+
+    def test_unchanged_catalog_is_cached_but_actions_revalidate(self):
+        self.manager.discover()
+        first = sum(c[0].endswith('dpkg-query') for c in self.fx.calls)
+        self.manager.discover()
+        self.assertEqual(sum(c[0].endswith('dpkg-query') for c in self.fx.calls), first)
+        self.manager.local_action('stop', 'system', 'worker.service')
+        self.assertGreater(sum(c[0].endswith('dpkg-query') for c in self.fx.calls), first)
+        command = self.mutations()[-1]
+        self.assertIn('--no-block', command)
+
+    def test_only_app_package_file_lists_are_read(self):
+        for number in range(25):
+            self.fx.package('system-' + str(number), ['/usr/share/doc/system-' + str(number)], desktop=False)
+        read = []
+        original = Path.read_text
+        def tracked(path, *args, **kwargs):
+            # The fake dpkg search necessarily reads fixtures. Count only the
+            # package-index caller, not our stand-in for the C dpkg database.
+            import inspect
+            if inspect.currentframe().f_back.f_code.co_filename.endswith('services_backend.py'):
+                read.append(path.name)
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'read_text', tracked):
+            self.manager.discover()
+        self.assertEqual([p for p in read if p.endswith('.list')], ['store-app:arm64.list'])
+
+    def test_scan_read_timeout_and_total_scope_budget(self):
+        self.fx.package('workers', ['/usr/lib/systemd/system/job@.service'])
+        self.index.refresh()
+        elapsed = [0.0]
+        timeouts = []
+        def limited(args, timeout):
+            timeouts.append(timeout)
+            elapsed[0] += 1.4
+            return self.fx.run(args, timeout)
+        self.manager.runner = limited
+        with patch('services_backend.time.monotonic', side_effect=lambda: elapsed[0]):
+            with self.assertRaisesRegex(ServiceError, 'scan timed out'):
+                self.manager._scope_services('system')
+        self.assertEqual(len(timeouts), 2)
+        self.assertLessEqual(max(timeouts), READ_TIMEOUT)
+        self.assertLess(timeouts[-1], timeouts[0])
+
+    def test_scan_timeouts_are_reported_in_english(self):
+        with patch('services_backend.subprocess.run', side_effect=subprocess.TimeoutExpired(['systemctl'], 2)):
+            with self.assertRaisesRegex(ServiceError, 'timed out after 2s'):
+                run(['systemctl'], timeout=2)
+
+
+
+class ManualExecutor:
+    def __init__(self):
+        self.jobs = []
+
+    def submit(self, fn, *args):
+        future = Future()
+        self.jobs.append((fn, args, future))
+        return future
+
+    def shutdown(self, **kwargs):
+        for _, _, future in self.jobs:
+            if not future.done():
+                future.cancel()
+
+
+class Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
 
 
 class UITests(unittest.TestCase):
     def setUp(self):
-        self.ui = UI(demo=True)
+        self.clock = Clock()
+        self.ui = UI(demo=True, clock=self.clock)
+        self.ui.scan_executor.shutdown()
+        self.ui.action_executor.shutdown()
+        self.ui.scan_executor = ManualExecutor()
+        self.ui.action_executor = ManualExecutor()
+        self.ui.demo = False
+        self.ui.loaded = True
+        self.ui.next_scan_at = 105
 
     def tearDown(self):
         self.ui.close()
 
-    def test_confirmation_defaults_to_cancel_and_is_bound_to_service(self):
-        self.ui.key('KEY_S')
-        self.assertFalse(self.ui.yes)
-        self.assertEqual(self.ui.confirm[1], DEMO[0])
-        with patch.object(self.ui, 'perform') as perform:
-            self.ui.key('KEY_ENTER')
-            perform.assert_not_called()
-            self.ui.key('KEY_R')
-            self.ui.key('KEY_C')
-            self.ui.key('KEY_ENTER')
-            perform.assert_called_once_with('restart', DEMO[0])
+    def scan(self, services, warnings=(), failed=frozenset()):
+        self.ui.refresh()
+        self.ui.scan_future.set_result(ScanResult(services, warnings, failed))
+        self.ui.tick()
 
-    def test_boot_control_is_separate_from_process_control(self):
-        self.ui.key('KEY_B')
-        self.assertEqual(self.ui.confirm[0], 'disable')
-        self.ui.key('KEY_ESC')
+    def accept_action(self, svc=DEMO[0]):
+        self.ui.pending[svc.key].future.set_result('')
+        self.ui.tick()
+
+    def test_s_toggles_start_and_stop_immediately(self):
+        self.ui.key('KEY_S')
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Stopping')
+        fn, args, _ = self.ui.action_executor.jobs[0]
+        self.assertEqual(args, ('stop', 'system', 'filesync.service'))
         self.ui.key('KEY_X')
+        self.ui.key('KEY_S')
+        self.assertEqual(self.ui.display_status(DEMO[1]), 'Starting')
+        self.assertEqual(self.ui.action_executor.jobs[1][1], ('start', 'system', 'usbbridge.service'))
+        self.assertEqual(self.ui.page, 'list')
+
+    def test_stop_transition_waits_for_confirmed_systemd_result(self):
+        self.ui.key('KEY_S')
+        self.accept_action()
+        stopping = replace(DEMO[0], active='deactivating', sub='stop-sigterm', job='42')
+        self.scan([stopping, *DEMO[1:]])
+        self.assertEqual(self.ui.display_status(stopping), 'Stopping')
+        stopped = replace(DEMO[0], active='inactive', sub='dead', pid=0, job='0')
+        self.scan([stopped, *DEMO[1:]])
+        self.assertEqual(self.ui.display_status(stopped), 'Stopped')
+        self.assertNotIn(DEMO[0].key, self.ui.pending)
+        self.ui.key('KEY_S')
+        self.assertEqual(self.ui.display_status(stopped), 'Starting')
+        self.accept_action()
+        self.scan(DEMO)
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
+
+    def test_restart_does_not_finish_while_systemd_job_is_queued(self):
+        self.ui.key('KEY_R')
+        self.accept_action()
+        self.scan([replace(DEMO[0], job='77'), *DEMO[1:]])
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Restarting')
+        self.scan([replace(DEMO[0], job='0'), *DEMO[1:]])
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
+
+    def test_scan_in_progress_does_not_disable_controls(self):
+        self.ui.refresh()
+        self.assertFalse(self.ui.scan_future.done())
+        self.ui.key('KEY_S')
+        self.assertEqual(self.ui.action_executor.jobs[0][1][0], 'stop')
+        self.ui.key('KEY_X')
+        self.assertEqual(self.ui.current.key, DEMO[1].key)
+        self.ui.key('KEY_R')
+        self.assertEqual(len(self.ui.action_executor.jobs), 2)
+
+    def test_scan_started_before_command_cannot_clear_transition(self):
+        self.ui.refresh()
+        old_future = self.ui.scan_future
+        self.ui.key('KEY_R')
+        self.accept_action()
+        old_future.set_result(ScanResult(DEMO))
+        self.ui.tick()
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Restarting')
+        self.assertIn(DEMO[0].key, self.ui.pending)
+        self.assertIsNot(self.ui.scan_future, old_future)
+        self.ui.scan_future.set_result(ScanResult(DEMO))
+        self.ui.tick()
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
+
+    def test_polling_is_silent_and_uses_five_seconds(self):
+        self.ui.services = sorted(DEMO, key=lambda s: (s.app.casefold(), s.name, s.scope))
+        before = self.ui.render().tobytes()
+        self.clock.now = 104.9
+        self.ui.tick()
+        self.assertIsNone(self.ui.scan_future)
+        self.clock.now = 105
+        self.ui.tick()
+        self.assertIsNotNone(self.ui.scan_future)
+        self.assertEqual(before, self.ui.render().tobytes())
+        self.clock.now = 107
+        self.ui.scan_future.set_result(ScanResult(DEMO))
+        self.ui.tick()
+        self.assertEqual(self.ui.next_scan_at, 110)
+        self.assertEqual(before, self.ui.render().tobytes())
+        self.assertEqual(REFRESH_INTERVAL, 5)
+
+    def test_boot_changes_only_boot_column(self):
         self.ui.key('KEY_B')
-        self.assertEqual(self.ui.confirm[0], 'enable')
-        self.ui.key('KEY_ESC')
+        self.assertEqual(self.ui.display_boot(DEMO[0]), 'Off...')
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
+        self.accept_action()
+        self.scan([replace(DEMO[0], boot='disabled'), *DEMO[1:]])
+        self.assertEqual(self.ui.display_boot(self.ui.current), 'Off')
+        self.assertEqual(self.ui.current.status, 'Started')
+        self.ui.key('KEY_B')
+        self.assertEqual(self.ui.action_executor.jobs[-1][1][0], 'enable')
+
+    def test_static_boot_and_masked_service_show_real_errors(self):
         self.ui.selected = 3
         self.ui.key('KEY_B')
-        self.assertIsNone(self.ui.confirm)
-        self.assertIn('STATICO', self.ui.notice)
+        self.assertEqual(self.ui.page, 'errors')
+        self.assertIn('Static', self.ui.errors[0])
+        self.assertFalse(self.ui.action_executor.jobs)
+        self.ui.key('KEY_ESC')
+        self.ui.services = [replace(DEMO[0], load='masked', boot='masked')]
+        self.ui.selected = 0
+        self.ui.key('KEY_S')
+        self.assertIn('masked', self.ui.errors[0])
+        self.assertFalse(self.ui.action_executor.jobs)
+
+    def test_duplicate_keys_cannot_submit_same_operation_twice(self):
+        self.ui.key('KEY_R')
+        self.ui.key('KEY_R')
+        self.ui.key('KEY_S')
+        self.ui.key('KEY_B')
+        self.assertEqual(len(self.ui.action_executor.jobs), 1)
+
+    def test_failed_scope_preserves_rows_as_unknown(self):
+        self.scan([DEMO[2]], ('system: timed out',), frozenset(('system',)))
+        svc = next(s for s in self.ui.services if s.key == DEMO[0].key)
+        self.assertTrue(svc.stale)
+        self.assertEqual(svc.status, 'Unknown')
+        self.assertEqual(svc.boot_text, '?')
+        self.ui.key('KEY_S')
+        self.assertIn('state unavailable', self.ui.errors[0])
+        self.assertFalse(self.ui.action_executor.jobs)
+        self.scan(DEMO)
+        self.assertFalse(any(s.stale for s in self.ui.services))
+
+    def test_failure_remains_readable_after_refresh(self):
+        self.ui.key('KEY_S')
+        self.ui.pending[DEMO[0].key].future.set_exception(ServiceError('sudo: a password is required'))
+        self.ui.tick()
+        self.assertEqual(self.ui.page, 'errors')
+        self.scan(DEMO)
+        self.assertIn('password', self.ui.errors[0])
+        self.assertNotIn(DEMO[0].key, self.ui.pending)
+        self.assertEqual(self.ui.display_status(DEMO[0]), 'Started')
+
+    def test_unconfirmed_transition_expires_without_blocking_navigation(self):
+        self.ui.key('KEY_S')
+        self.accept_action()
+        self.clock.now += 121
+        self.ui.tick()
+        self.assertNotIn(DEMO[0].key, self.ui.pending)
+        self.assertIn('could not be confirmed', self.ui.errors[0])
+        self.ui.key('KEY_ESC')
+        self.ui.key('KEY_X')
+        self.assertEqual(self.ui.current.key, DEMO[1].key)
+
+    def test_refresh_preserves_selection_and_handles_removal(self):
+        self.ui.selected = 1
+        self.scan([DEMO[2], DEMO[1], DEMO[0]])
+        self.assertEqual(self.ui.current.key, DEMO[1].key)
+        self.scan([])
+        self.assertIsNone(self.ui.current)
+        self.ui.key('KEY_R')
+        self.assertFalse(self.ui.pending)
 
     def test_escape_short_back_long_exit(self):
         self.ui.page = 'detail'
@@ -267,51 +491,55 @@ class UITests(unittest.TestCase):
         self.ui.tick(21.1)
         self.assertTrue(self.ui.quit)
 
-    def test_no_actions_during_background_operation(self):
-        self.ui.future = Future()
-        self.ui.request('stop')
-        self.assertIsNone(self.ui.confirm)
-        self.ui.future.cancel()
-        self.ui.future = None
-
-    def test_failure_remains_readable_after_refresh(self):
-        self.ui.future = Future()
-        self.ui.future.set_exception(ServiceError('sudo: a password is required'))
-        self.ui.operation = 'Stop'
-        self.ui.tick(10)
-        self.ui.future = Future()
-        self.ui.future.set_result(DEMO)
-        self.ui.operation = 'refresh'
-        self.ui.tick(11)
-        self.assertIn('password', self.ui.errors[0])
-        self.ui.key('KEY_I')
-        self.assertEqual(self.ui.page, 'errors')
-
-    def test_refresh_preserves_selection_and_handles_removal(self):
-        self.ui.selected = 1
-        self.ui.future = Future()
-        self.ui.future.set_result([DEMO[2], DEMO[1], DEMO[0]])
-        self.ui.tick(10)
-        self.assertEqual(self.ui.current.key, DEMO[1].key)
-        self.ui.future = Future()
-        self.ui.future.set_result([])
-        self.ui.tick(11)
-        self.assertIsNone(self.ui.current)
-        self.ui.key('KEY_R')
-        self.assertIsNone(self.ui.confirm)
+    def test_render_list_uses_four_rows_and_one_footer(self):
+        import services
+        drawn = []
+        from PIL import ImageDraw
+        real = ImageDraw.ImageDraw.text
+        def capture(draw, xy, text, *args, **kwargs):
+            drawn.append((xy, text))
+            return real(draw, xy, text, *args, **kwargs)
+        with patch.object(ImageDraw.ImageDraw, 'text', capture):
+            self.ui.render()
+        labels = [text for _, text in drawn]
+        self.assertTrue(all(s.app in labels for s in DEMO))
+        footer = [text for (_, y), text in drawn if y > 152]
+        self.assertEqual(footer, ['S Start/Stop   R Restart   B Boot'])
+        self.assertFalse(any('scan' in text.lower() or 'wait' in text.lower() for text in labels))
 
     def test_render_all_pages_at_native_resolution(self):
-        for page in ('list', 'detail', 'help', 'errors'):
+        for page in ('list', 'detail', 'errors'):
             self.ui.page = page
             self.ui.errors = ['x' * 400]
-            im = self.ui.render()
-            self.assertEqual(im.size, (320, 170))
+            self.assertEqual(self.ui.render().size, (320, 170))
         self.ui.page = 'list'
-        self.ui.key('KEY_S')
-        self.assertEqual(self.ui.render().size, (320, 170))
-        self.ui.key('KEY_ESC')
         self.ui.services = []
         self.assertEqual(self.ui.render().size, (320, 170))
+
+    def test_real_background_scan_does_not_queue_commands_behind_it(self):
+        read_started = Event()
+        release_read = Event()
+        command_sent = Event()
+        class BlockingManager:
+            def scan(self, force=False):
+                read_started.set()
+                if not release_read.wait(2):
+                    raise AssertionError('Test did not release its scan')
+                return ScanResult(DEMO)
+            def action(self, *args):
+                command_sent.set()
+        ui = UI(BlockingManager())
+        try:
+            self.assertTrue(read_started.wait(1))
+            ui.services = list(DEMO)
+            ui.key('KEY_S')
+            self.assertTrue(command_sent.wait(0.5), 'A read scan blocked a service command')
+            self.assertFalse(ui.scan_future.done())
+            self.assertEqual(ui.display_status(DEMO[0]), 'Stopping')
+        finally:
+            release_read.set()
+            ui.close()
+
 
 
 if __name__ == '__main__':
