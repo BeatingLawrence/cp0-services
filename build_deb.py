@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build a portable Debian archive using Python + Pillow, also on macOS."""
 from pathlib import Path
+import argparse
 import gzip
 import io
 import tarfile
-import zipfile
 from PIL import Image, ImageDraw
 from services_backend import VERSION
 
@@ -42,7 +42,10 @@ def ar_member(name, content):
     return header.encode('ascii') + content + (b'\n' if len(content) % 2 else b'')
 
 
-def build():
+def build(replace=False):
+    output = HERE / f'{PACKAGE}_{VERSION}_all.deb'
+    if output.exists() and not replace:
+        raise SystemExit('Release already exists. Increment VERSION, or explicitly use --replace for a rebuild.')
     files = {}
     def put(path, content, mode=0o644):
         files[path] = (content.encode() if isinstance(content, str) else content, mode)
@@ -127,24 +130,14 @@ Description: Cardputer Zero app service manager
     conffiles = 'etc/sudoers.d/cp0-services\n'
     control_files = {'control': (control.encode(), 0o644),
                      'conffiles': (('/' + conffiles).encode(), 0o644)}
-    output = HERE / f'{PACKAGE}_{VERSION}_all.deb'
     output.write_bytes(b'!<arch>\n' + ar_member('debian-binary', b'2.0\n') +
                        ar_member('control.tar.gz', tar_bytes(control_files)) +
                        ar_member('data.tar.gz', tar_bytes(files)))
     print(output)
-    zip_path = HERE / f'Services-{VERSION}.zip'
-    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in ('README.md', 'CHANGELOG.md', 'services.py', 'services_backend.py', 'build_deb.py', output.name):
-            archive.write(HERE / name, name)
-        for path in sorted((HERE / 'tests').glob('test_*.py')):
-            archive.write(path, 'tests/' + path.name)
-        for name in ('preview-list.png', 'preview-detail.png', 'preview-transitions.png', 'preview-errors.png', 'preview-empty.png'):
-            path = HERE / name
-            if path.exists():
-                archive.write(path, path.name)
-    print(zip_path)
     return output
 
 
 if __name__ == '__main__':
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--replace', action='store_true', help='Explicitly replace this same version during a rebuild')
+    build(parser.parse_args().replace)

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Use an independent Git repository for source history and release tags.
+- Build Debian packages without generating ZIP backups; preserve existing artifacts.
+
 ## 0.2.1
 
 - Replace two-second read timeouts with 30-second state reads and 60-second catalog queries.

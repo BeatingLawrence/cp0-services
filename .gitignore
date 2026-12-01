@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+*.deb
+*.zip
+preview*.png
+.venv/
+.pytest_cache/
+dist/
+build/

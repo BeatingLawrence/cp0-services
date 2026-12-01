@@ -183,8 +183,9 @@ python3 build_deb.py
 ```
 
 Previews use **demo data** and never inspect or control actual services. The
-builder creates a `.deb` and `Services-0.2.1.zip` using Python and Pillow, also
-on macOS without dpkg-deb. Tests cover ownership filtering, privilege checks,
+builder creates only the installable `.deb` using Python and Pillow, also
+on macOS without dpkg-deb. Source history lives in Git; release ZIP backups are
+not generated. Existing packages are protected unless `--replace` is supplied. Tests cover ownership filtering, privilege checks,
 nonblocking actions, slow reads and stops, catalog caching, transitions, stale
 scan results, forced refresh from errors, read cancellation, continued input
 during a blocked read, polling and rendering.
@@ -199,3 +200,20 @@ validation on the real device. No connected device was available for this update
 - [Store installation metadata](https://github.com/CardputerZero/Store/blob/main/main/backend/appstore_native.cpp)
 - [systemctl commands and state semantics](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
 - [dpkg-query ownership lookup](https://manpages.debian.org/trixie/dpkg/dpkg-query.1.en.html)
+
+## Git workflow
+
+This directory is an independent local Git repository on `main`. Existing release
+snapshots were imported from their original archives and tagged by version;
+the import commit messages record their archive provenance. These snapshots are
+release-level history, not a reconstruction of every original editing step.
+
+Use Git commits for source changes and tags for new releases. Build only the
+installable `.deb`; no ZIP backup is generated automatically. Existing release
+archives remain on disk. Packages, generated previews and caches are ignored.
+
+```sh
+git status
+git log --oneline --decorate
+git diff
+```
