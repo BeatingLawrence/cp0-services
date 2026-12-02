@@ -1,0 +1,74 @@
+name: Test and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2t64 sox fonts-dejavu-core
+          python -m pip install -r requirements-dev.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Build migration test package
+        run: python build_deb.py
+      - name: Test install and upgrade in Debian 13
+        run: >-
+          docker run --rm --network none
+          --mount "type=bind,src=$PWD,dst=/work,readonly"
+          debian:trixie-slim sh /work/tests/test_package_upgrade.sh
+          /work/build/cp0-services_0.2.3_all.deb
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Build package and demo listing assets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core
+          python -m pip install -r requirements-dev.txt
+          python build_deb.py
+          python tools/prepare_store.py
+          (cd build && sha256sum *.deb) > build/SHA256SUMS
+          (cd build/store && sha256sum *.png) >> build/SHA256SUMS
+      - name: Check release tag matches package version
+        run: |
+          python - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          version = json.loads(Path('app-builder.json').read_text())['version']
+          assert os.environ['GITHUB_REF_NAME'] == 'v' + version
+          PYTHON
+      - name: Publish preview release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace preserved assets.' >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" build/*.deb build/store/*.png build/SHA256SUMS \
+            --verify-tag --prerelease --latest=false \
+            --title "Services $GITHUB_REF_NAME" --notes-file docs/RELEASE_NOTES.md

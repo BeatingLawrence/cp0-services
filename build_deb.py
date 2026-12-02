@@ -77,7 +77,7 @@ StartupNotify=false
     put('usr/share/doc/cp0-services/LICENSE', (HERE / 'LICENSE').read_bytes())
     put('usr/share/doc/cp0-services/copyright', '''Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Services
-Source: Local project
+Source: https://github.com/BeatingLawrence/cp0-services
 
 Files: *
 Copyright: 2026 Services contributors

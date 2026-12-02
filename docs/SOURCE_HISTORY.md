@@ -21,3 +21,10 @@ Original ZIPs are preserved outside this repository in
 Version 0.2.2 (`v0.2.2`) removes automatic sudoers installation and retires the
 old package-owned rule through Debian conffile metadata. Its changes are recorded
 in Git after the imported snapshots; no release ZIP was created.
+
+## Public release preparation 0.2.3
+
+Version 0.2.3 (`v0.2.3`) adds the public source URL, active store manifest,
+reproducible listing assets and the GitHub release workflow. The initial GitHub
+license commit was merged without replacing the existing local release history.
+The prior version tags retain their original commits.

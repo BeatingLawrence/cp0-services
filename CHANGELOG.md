@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+- Prepare the first public GitHub release and active AppStore listing metadata.
+- Include reproducible store images rendered from demonstration data.
+- Build, test and attach the Debian package through the release workflow.
+- Preserve previous source commits, version tags and release artifacts.
+
 ## 0.2.2
 
 - Stop installing a sudoers rule; system actions use the device's existing sudo authorization.

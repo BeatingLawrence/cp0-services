@@ -1,19 +1,21 @@
 {
   "package_name": "cp0-services",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "app_name": "Services",
   "bin_name": "cp0-services",
   "description": "Inspect package-owned systemd services and control their state and boot setting.",
   "store": {
     "summary": "Manage installed Cardputer Zero app services and autostart.",
-    "description": "Inspect package-owned systemd services and control their state and boot setting.",
+    "description": "Inspect and manage package-owned Cardputer Zero app services: state, PID, start, stop, restart and autostart. The UI runs as the launcher user. System actions use a validating helper and existing sudo authorization; an administrator may need to configure the documented local permission. The package installs no sudoers rule. Listing screenshots use demonstration data.",
     "categories": [
       "System Tools"
     ],
     "screenshots": [
-      "screenshots/main.png"
+      "build/store/list.png",
+      "build/store/detail.png",
+      "build/store/transitions.png"
     ],
-    "icon": "packaging/icon.png",
+    "icon": "build/store/icon.png",
     "license": "MIT",
     "author": {
       "github": "BeatingLawrence",
@@ -28,6 +30,7 @@
       "additional_hardware": false,
       "background_service": false,
       "external_display": false
-    }
+    },
+    "source_repo": "https://github.com/BeatingLawrence/cp0-services"
   }
 }

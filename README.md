@@ -1,4 +1,4 @@
-# Services 0.2.2 — Cardputer Zero
+# Services 0.2.3 — Cardputer Zero
 
 A keyboard-driven service manager for installed Cardputer Zero apps. The
 320×170 framebuffer UI lists package-owned systemd services, their state and
@@ -11,10 +11,10 @@ All project content and UI text are in English.
 
 ## Install or upgrade
 
-Copy `cp0-services_0.2.2_all.deb` to the Cardputer Zero, then run:
+Copy `cp0-services_0.2.3_all.deb` to the Cardputer Zero, then run:
 
 ```sh
-sudo apt install ./cp0-services_0.2.2_all.deb
+sudo apt install ./cp0-services_0.2.3_all.deb
 ```
 
 Open **Services** from the launcher. The same command upgrades earlier versions.
@@ -241,7 +241,7 @@ run in a disposable Debian container with the source mounted read-only:
 docker run --rm --network none \
   --mount "type=bind,src=$PWD,dst=/work,readonly" \
   debian:trixie-slim sh /work/tests/test_package_upgrade.sh \
-  /work/build/cp0-services_0.2.2_all.deb
+  /work/build/cp0-services_0.2.3_all.deb
 ```
 
 It checks fresh installation, retirement of an unchanged old rule, preservation
@@ -283,10 +283,21 @@ git diff
 - Root: application modules, Debian builder, README, license and development dependencies.
 - `tests/`: automated checks.
 - `docs/`: publication notes and verified source history.
-- `packaging/`: draft store listing metadata.
+- `tools/`: reproducible store asset generation.
+- `app-builder.json`: active AppStore listing metadata.
 - `build/`: ignored new packages and local output.
 - `build/releases/`: preserved original Debian packages.
 - `build/previews/`: ignored generated UI previews.
 
 See [publication preparation](docs/PUBLISHING.md) and
 [verified source history](docs/SOURCE_HISTORY.md).
+
+## Public releases
+
+Source repository: https://github.com/BeatingLawrence/cp0-services
+
+The GitHub release workflow tests and builds each new tagged version. Download
+the `.deb` from Releases; generated packages and listing illustrations are kept
+out of Git. Run `python3 tools/prepare_store.py` to reproduce the demo listing
+images in `build/store/`. See [publishing](docs/PUBLISHING.md) and
+[release notes](docs/RELEASE_NOTES.md) for the current review status.
