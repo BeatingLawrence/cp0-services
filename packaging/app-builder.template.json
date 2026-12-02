@@ -1,6 +1,6 @@
 {
   "package_name": "cp0-services",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "app_name": "Services",
   "bin_name": "cp0-services",
   "description": "Inspect package-owned systemd services and control their state and boot setting.",

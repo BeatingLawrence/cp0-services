@@ -60,11 +60,7 @@ sys.path.insert(0, '/usr/share/cp0-services')
     put('usr/share/cp0-services/control.py', bootstrap + 'from services_backend import helper_main\nraise SystemExit(helper_main())\n')
     put('usr/bin/cp0-services', '#!/bin/sh\nexec /usr/bin/python3 -I -B /usr/share/cp0-services/launch.py "$@"\n', 0o755)
     put('usr/lib/cp0-services/control', '#!/bin/sh\nexec /usr/bin/python3 -I -B /usr/share/cp0-services/control.py "$@"\n', 0o755)
-    # Only the administrative sudo group can invoke the package-scoped helper.
-    # No shell, systemctl wildcard or caller-supplied executable is permitted.
-    put('etc/sudoers.d/cp0-services',
-        '# Services: helper validates the action and dpkg ownership of each app unit.\n'
-        '%sudo ALL=(root) NOPASSWD: /usr/lib/cp0-services/control\n', 0o440)
+    # Authorization belongs to the device administrator, outside this package.
     put('usr/share/APPLaunch/applications/cp0-services.desktop', '''[Desktop Entry]
 Type=Application
 Name=Services
@@ -124,15 +120,18 @@ Architecture: all
 Section: admin
 Priority: optional
 Maintainer: BeatingLawrence <49538614+BeatingLawrence@users.noreply.github.com>
+Pre-Depends: dpkg (>= 1.20.6)
 Depends: python3 (>= 3.9), python3-pil, python3-evdev, fonts-dejavu-core, systemd, sudo, dpkg
 Installed-Size: {installed_size}
 Description: Cardputer Zero app service manager
  Keyboard-driven 320x170 framebuffer UI for package-owned systemd services.
  Shows state and PID, starts/stops/restarts services, and manages autostart.
 '''
-    conffiles = 'etc/sudoers.d/cp0-services\n'
+    # Let dpkg retire the old package-owned rule during upgrade. No maintainer
+    # script creates, edits or installs a replacement sudoers policy.
+    conffiles = 'remove-on-upgrade /etc/sudoers.d/cp0-services\n'
     control_files = {'control': (control.encode(), 0o644),
-                     'conffiles': (('/' + conffiles).encode(), 0o644)}
+                     'conffiles': (conffiles.encode(), 0o644)}
     output.write_bytes(b'!<arch>\n' + ar_member('debian-binary', b'2.0\n') +
                        ar_member('control.tar.gz', tar_bytes(control_files)) +
                        ar_member('data.tar.gz', tar_bytes(files)))

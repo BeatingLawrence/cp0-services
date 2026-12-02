@@ -216,6 +216,18 @@ class BackendTests(unittest.TestCase):
             manager.action('stop', 'system', 'worker.service')
         self.assertEqual(captured, [['/usr/bin/sudo', '-n', '--', HELPER, 'stop', 'system', 'worker.service']])
 
+    def test_denied_system_action_does_not_fall_back_to_direct_control(self):
+        calls = []
+        def denied(args, timeout):
+            calls.append(args)
+            raise ServiceError('sudo: a password is required')
+        manager = Manager(runner=denied)
+        with patch('os.geteuid', return_value=1000), patch.object(manager, 'local_action') as direct:
+            with self.assertRaisesRegex(ServiceError, 'password is required'):
+                manager.action('stop', 'system', 'worker.service')
+        direct.assert_not_called()
+        self.assertEqual(calls, [['/usr/bin/sudo', '-n', '--', HELPER, 'stop', 'system', 'worker.service']])
+
     def test_helper_clears_caller_environment(self):
         with patch.dict(os.environ, {'DBUS_SYSTEM_BUS_ADDRESS': 'untrusted', 'PYTHONPATH': '/tmp/untrusted'}), \
              patch('os.geteuid', return_value=0), patch('services_backend.Manager') as mock:

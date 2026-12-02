@@ -11,7 +11,7 @@ import re
 import subprocess
 import time
 
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 READ_TIMEOUT = 30.0
 CATALOG_TIMEOUT = 60.0
 ACTION_TIMEOUT = 60.0

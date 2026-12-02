@@ -1,4 +1,4 @@
-# Services 0.2.1 — Cardputer Zero
+# Services 0.2.2 — Cardputer Zero
 
 A keyboard-driven service manager for installed Cardputer Zero apps. The
 320×170 framebuffer UI lists package-owned systemd services, their state and
@@ -11,10 +11,10 @@ All project content and UI text are in English.
 
 ## Install or upgrade
 
-Copy `cp0-services_0.2.1_all.deb` to the Cardputer Zero, then run:
+Copy `cp0-services_0.2.2_all.deb` to the Cardputer Zero, then run:
 
 ```sh
-sudo apt install ./cp0-services_0.2.1_all.deb
+sudo apt install ./cp0-services_0.2.2_all.deb
 ```
 
 Open **Services** from the launcher. The same command upgrades earlier versions.
@@ -144,19 +144,61 @@ service. Closing Services leaves each service in its current state.
 
 The UI runs as the launcher's user and uses `systemctl --user` for user services.
 System-service actions invoke `sudo -n` on one installed helper:
-`/usr/lib/cp0-services/control`. The package installs
-`/etc/sudoers.d/cp0-services` with mode 0440 for the administrative **sudo** group.
-It does not grant passwordless access to arbitrary systemctl or shell commands.
+`/usr/lib/cp0-services/control`. Version 0.2.2 does not install a sudoers rule,
+grant new sudo permissions or change group membership. Existing passwordless authorization for that helper
+(or broader authorization already configured by the administrator) is used.
+Password prompts are not shown on the framebuffer. Without suitable permission,
+system actions report the sudo error; reading and user-service actions remain
+available.
 
 The helper accepts only start, stop, restart, enable or disable on one system
 service. It independently rebuilds dpkg ownership and validates the loaded
 fragment before issuing a command. It ignores the caller's environment and
 loads isolated Python code from the root-managed `/usr/share/cp0-services`.
+Do not run the entire UI with sudo; that would switch the user-service scope
+away from the launcher user.
 
-If the launcher user is not in the sudo group, reading remains possible but
-system actions fail with a diagnostic. Password prompts are not shown on the
-framebuffer. Do not run the entire UI with sudo; that would switch the user
-service scope away from the launcher user.
+### Optional administrator setup
+
+First review the launcher's existing sudo policy from a terminal logged in as
+that same user:
+
+```sh
+sudo -n -ll -- /usr/lib/cp0-services/control
+```
+
+This lists permission for the helper without executing it or controlling a
+service. Review whether the matching rule is `NOPASSWD`; listing successfully
+with cached credentials alone does not establish passwordless access.
+On an upgrade, the old package-owned rule may be the source of the current grant;
+that rule alone will not provide authorization after it is retired.
+
+Only if the device needs an additional grant, an administrator can use:
+
+```sh
+sudo visudo -f /etc/sudoers.d/cp0-services-local
+```
+
+For example, to authorize launcher user `pi`, add this single rule (replace `pi`
+with the actual launcher account):
+
+```sudoers
+pi ALL=(root) NOPASSWD: /usr/lib/cp0-services/control
+```
+
+The rule authorizes this validating helper, without granting arbitrary shell or
+systemctl commands. Keep the file owned by root with mode 0440, and validate the
+complete sudo configuration with `sudo visudo -c`. The package does not create
+this optional local rule and does not remove it on upgrade or uninstall.
+
+### Upgrading from 0.2.1 or earlier
+
+The old package-owned `/etc/sudoers.d/cp0-services` is marked `remove-on-upgrade`
+in the Debian control metadata. dpkg removes the original rule during the upgrade
+and saves local edits in `/etc/sudoers.d/cp0-services.dpkg-old`; no package script
+writes a replacement. If the launcher relied on that rule, arrange the explicit local
+authorization above before upgrading. Other sudo rules are unaffected. Debian 13
+supports this mechanism; the package requires dpkg 1.20.6 or newer.
 
 ## Diagnostics and development
 
@@ -186,12 +228,28 @@ python3 build_deb.py
 Previews use **demo data** and never inspect or control actual services. The
 builder creates only the installable `.deb` using Python and Pillow, also
 on macOS without dpkg-deb. Source history lives in Git; release ZIP backups are
-not generated. Existing packages are protected unless `--replace` is supplied. Tests cover ownership filtering, privilege checks,
+not generated. Existing packages are protected unless `--replace` is supplied. Tests cover the
+package contents, obsolete-rule retirement metadata, ownership filtering, privilege checks,
 nonblocking actions, slow reads and stops, catalog caching, transitions, stale
 scan results, forced refresh from errors, read cancellation, continued input
 during a blocked read, polling and rendering.
 
-Version 0.1.0 was reported working on the user's Cardputer Zero. Version 0.2.1
+The separate Debian migration test uses temporary installation roots and can
+run in a disposable Debian container with the source mounted read-only:
+
+```sh
+docker run --rm --network none \
+  --mount "type=bind,src=$PWD,dst=/work,readonly" \
+  debian:trixie-slim sh /work/tests/test_package_upgrade.sh \
+  /work/build/cp0-services_0.2.2_all.deb
+```
+
+It checks fresh installation, retirement of an unchanged old rule, preservation
+of a modified rule as `.dpkg-old`, and preservation of an administrator's separate
+local rule. It skips application dependency checks inside an empty test database
+and never starts the app or any system service.
+
+Version 0.1.0 was reported working on the user's Cardputer Zero. Version 0.2.2
 has been tested locally with simulated services; the updated build still needs
 validation on the real device. No connected device was available for this update.
 

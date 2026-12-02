@@ -1,47 +1,66 @@
-# Local verification — 2026-12-02
+# Services 0.2.2 verification — 2026-12-02
 
-Environment: macOS ARM64, Python 3.13, Pillow 13.0.0, NumPy 2.5.5 for Voice FX.
-
-## Release source history
-
-Verified **3** original archives against their separate tagged import commits.
-Every source file matched byte for byte and every original archive SHA-256
-matched its import commit message. No existing commit or release tag was changed.
-See [source-history.json](source-history.json) for the full import record.
+Environment: macOS ARM64, Python 3.13 and Pillow 13.0.0.
 
 ## Automated checks
 
-`python3 -m unittest discover -s tests -v`: **45 passed**, **0 skipped**.
+`python3 -m unittest discover -s tests -v`: **50 passed**, **0 skipped**.
+The added checks verify that the package installs no sudoers policy or maintainer
+scripts, retains its root-owned validating helper and isolated source files,
+marks only the old package rule for retirement, protects existing outputs and
+does not fall back to direct control after sudo refuses an action.
 
 ## Debian package inspection
 
-Built the current package with `python3 build_deb.py`. Independently read the
-Debian archive with the system `ar` utility and inspected both tar members:
+Built `build/cp0-services_0.2.2_all.deb` with the portable builder. Independently
+read its Debian ar members and tar archives using the system `ar` utility:
 
-- Debian 2.0 marker, package name, version, architecture and maintainer match.
-- Installed application source bytes match the working source files.
-- The APPLaunch desktop entry points to the installed executable.
-- MIT license is included; files have root ownership and expected modes.
-- A second build refuses to overwrite an existing output.
-- A build into another output directory produces identical bytes.
-- Preserved original archives, packages and previews retain their checksums.
+- Debian 2.0 marker, package metadata and installed source bytes match.
+- There are no installed files under `/etc/`.
+- The control archive contains only `control` and `conffiles`; no setup scripts.
+- `conffiles` contains `remove-on-upgrade /etc/sudoers.d/cp0-services`.
+- `Pre-Depends: dpkg (>= 1.20.6)` declares the required format support.
+- The package-scoped helper remains executable and owned by root.
+- The previous release packages and source archives are preserved.
 
-The reports and current package hashes are in ignored `build/verification.json`
-and `build/store-path-check.json`. Package contents were inspected without
-installing or executing them. `dpkg-deb` is not installed here; this is not the
-full official store submission preflight.
+Current package hashes and reports are in ignored `build/verification.json`
+and `build/store-path-check.json`.
 
 ## Store install paths
 
 The official `install_path_issue` function from `CardputerZero/packages`, blob
-`f2e27e99f7968260cd4076874d0b8d3daf7abd12`, was applied to every non-directory
-member of the package data tar.
+`f2e27e99f7968260cd4076874d0b8d3daf7abd12`, was applied to every installed file.
+**Passed:** no rejected installation paths. The old 0.2.1 sudoers path rejection
+is resolved. No maintainer script creates or edits sudoers policy.
 
-**Blocked:** `etc/sudoers.d/cp0-services` fails the current store path policy.
+This checks the known package-path issue, not the complete store submission
+process, listing metadata or actual device operation.
 
-## Remaining release work
+## Upgrade migration
 
-No device test, store upload, remote repository creation or publication occurred.
-Store metadata is a draft; listing images, a real-device demonstration, naming
-availability and final release review remain necessary. See
-[PUBLISHING.md](PUBLISHING.md) for the project-specific release conditions.
+The retirement marker uses Debian's documented
+[remove-on-upgrade conffile flag](https://manpages.debian.org/trixie/dpkg-dev/deb-conffiles.5.en.html).
+The [upstream dpkg migration tests](https://github.com/guillemj/dpkg/blob/main/tests/t-conffile-declarative-removal/Makefile)
+confirm removal of unchanged files and backup of modified files as `.dpkg-old`.
+
+`tests/test_package_upgrade.sh` adds independent fresh-install, unchanged-rule
+upgrade and modified-rule upgrade scenarios while checking that a separately
+managed local policy survives. Shell syntax validation passed. Runtime execution
+could not be completed here: the Docker daemon was unavailable after startup.
+The test must still run in a disposable Debian environment. No package was
+installed on the user's computer or Cardputer Zero.
+
+## Release source history
+
+The three original ZIP snapshots and existing release tags are unchanged; their
+source files and checksums were verified previously. Version 0.2.2 is developed
+directly in Git without a new ZIP archive. See
+[SOURCE_HISTORY.md](SOURCE_HISTORY.md).
+
+## Remaining device checks
+
+Verify the launcher's existing sudo permissions and system/user service actions
+on the device. Where needed, an administrator must configure the optional local
+rule before retiring the old package-owned rule. Store images, the real-device
+demonstration and final submission remain separate work. See
+[PUBLISHING.md](PUBLISHING.md).

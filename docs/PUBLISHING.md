@@ -1,7 +1,7 @@
 # Publication preparation
 
 Publication author: **BeatingLawrence**. The project uses **MIT**.
-Current application version: **0.2.1**. Nothing has been uploaded or submitted.
+Current application version: **0.2.2**. Nothing has been uploaded or submitted.
 
 ## Community route
 
@@ -24,9 +24,9 @@ python3 build_deb.py
 
 The builder works on Linux and macOS without `dpkg-deb`. New packages go to
 `build/`; originals stay in `build/releases/`. An existing output requires
-`--replace`. These preparation builds retain the application version; before a
-public release, assign a new version, update all version references, test, commit
-and tag the reviewed release. Existing release tags must not be moved.
+`--replace`. Version 0.2.2 is the local release for the authorization packaging
+change. Commit and tag future reviewed releases with new versions; do not move
+existing release tags.
 
 ## Store listing draft
 
@@ -53,7 +53,7 @@ CLI route, install the upstream AppBuilder CLI separately, log in with `czdev lo
 and run from this project's root after activating the completed manifest:
 
 ```sh
-/path/to/AppBuilder/czdev publish --deb build/cp0-services_0.2.1_all.deb
+/path/to/AppBuilder/czdev publish --deb build/cp0-services_0.2.2_all.deb
 ```
 
 `publish` uploads the package and opens a publication PR. This command is a future
@@ -67,19 +67,23 @@ controls, exit and the features described in the README. Capture the required
 video and store images using the reviewed release. Local simulated tests do not
 replace device testing.
 
-The package installs `/etc/sudoers.d/cp0-services` for the fixed, package-scoped
-helper. Review this privileged integration during store submission and verify
-start/stop/restart and autostart with both system and user app services on-device.
-The app itself is an interactive frontend, not a background service.
+Version 0.2.2 keeps the package-scoped helper but relies on existing sudo
+authorization for system-service actions. It installs no sudoers rule. Where the
+device requires an additional grant, an administrator can configure the optional
+local rule described in [README: Permissions](../README.md#permissions). Verify
+start/stop/restart and autostart with both system and user app services on-device,
+including a launcher user without permission. The app is an interactive frontend.
 
-## Confirmed store blocker
+## Store path correction
 
-Applying the official
-[install path policy](https://github.com/CardputerZero/packages/blob/main/.github/scripts/install_path_policy.py)
-(blob `f2e27e99f7968260cd4076874d0b8d3daf7abd12`) rejects
-`etc/sudoers.d/cp0-services`: the top-level configuration name `sudoers.d` does
-not match `cp0-services`. The current package retains its existing authorization
-behavior. Before submission, design and test a compliant authorization setup,
-such as moving the rule to an explicit administrator setup step outside the
-package, or obtain an approved integration from the store maintainers. Merely
-renaming the directory would stop sudo from reading the rule.
+The [official install path policy](https://github.com/CardputerZero/packages/blob/main/.github/scripts/install_path_policy.py)
+previously rejected the installed `etc/sudoers.d/cp0-services` file. Version 0.2.2
+removes it from the package data. The helper stays at its accepted package-scoped
+path. No maintainer script creates or edits sudoers policy.
+
+A `remove-on-upgrade` control entry retires the old package-owned rule through
+dpkg, supported since dpkg 1.20.6. An administrator-managed
+`/etc/sudoers.d/cp0-services-local` is separate and is not shipped or retired by
+the package. Existing installations must review whether they relied on the old
+rule before upgrading. See [local verification](VERIFICATION.md) for results and
+remaining device checks.

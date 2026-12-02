@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
+
+- Stop installing a sudoers rule; system actions use the device's existing sudo authorization.
+- Keep the fixed-purpose helper and independent package/service ownership checks.
+- Retire the old package-owned rule with dpkg's remove-on-upgrade conffile flag; preserve local edits as .dpkg-old.
+- Document optional administrator authorization for the launcher user.
+- Add packaging checks for permission policy, installed helpers and protected release outputs.
+- Add isolated Debian fresh-install and upgrade migration checks.
 
 - Use an independent Git repository for source history and release tags.
 - Build Debian packages without generating ZIP backups; preserve existing artifacts.
