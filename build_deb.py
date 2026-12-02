@@ -42,8 +42,10 @@ def ar_member(name, content):
     return header.encode('ascii') + content + (b'\n' if len(content) % 2 else b'')
 
 
-def build(replace=False):
-    output = HERE / f'{PACKAGE}_{VERSION}_all.deb'
+def build(replace=False, output_dir=None):
+    destination = Path(output_dir) if output_dir is not None else HERE / 'build'
+    destination.mkdir(parents=True, exist_ok=True)
+    output = destination / f'{PACKAGE}_{VERSION}_all.deb'
     if output.exists() and not replace:
         raise SystemExit('Release already exists. Increment VERSION, or explicitly use --replace for a rebuild.')
     files = {}
@@ -76,6 +78,7 @@ StartupNotify=false
 ''')
     put('usr/share/doc/cp0-services/README.md', (HERE / 'README.md').read_bytes())
     put('usr/share/doc/cp0-services/CHANGELOG.md', (HERE / 'CHANGELOG.md').read_bytes())
+    put('usr/share/doc/cp0-services/LICENSE', (HERE / 'LICENSE').read_bytes())
     put('usr/share/doc/cp0-services/copyright', '''Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Services
 Source: Local project
@@ -120,7 +123,7 @@ Version: {VERSION}
 Architecture: all
 Section: admin
 Priority: optional
-Maintainer: Services local build <local@localhost>
+Maintainer: BeatingLawrence <49538614+BeatingLawrence@users.noreply.github.com>
 Depends: python3 (>= 3.9), python3-pil, python3-evdev, fonts-dejavu-core, systemd, sudo, dpkg
 Installed-Size: {installed_size}
 Description: Cardputer Zero app service manager
@@ -140,4 +143,6 @@ Description: Cardputer Zero app service manager
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--replace', action='store_true', help='Explicitly replace this same version during a rebuild')
-    build(parser.parse_args().replace)
+    parser.add_argument('--output-dir', type=Path, help='Package destination (default: build/)')
+    args = parser.parse_args()
+    build(args.replace, args.output_dir)

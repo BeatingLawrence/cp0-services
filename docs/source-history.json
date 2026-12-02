@@ -1,0 +1,34 @@
+{
+  "project": "Services",
+  "verification": "Every source file matches its tagged import commit byte for byte. Original ZIP hashes match the import commit messages. Generated packages and previews are excluded from source commits.",
+  "archives_directory": "../../release-archives/Services",
+  "releases": [
+    {
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "commit": "06bb4485bce5be3a2b2b77b54924b8428156e2e3",
+      "archive": "Services-0.1.0.zip",
+      "archive_sha256": "91c1638d384bf0f910dc4698b4062babb02af47a594634d37056c23dd077deae",
+      "source_files": 5,
+      "nested_archive": null
+    },
+    {
+      "version": "0.2.0",
+      "tag": "v0.2.0",
+      "commit": "ddd3c70fff4c6594d163b953ae952ee6f8293b2c",
+      "archive": "Services-0.2.0.zip",
+      "archive_sha256": "75f5e14326c3ec7f67d2b0b180d9627881979b682c4676e474866d5e12fe3afb",
+      "source_files": 6,
+      "nested_archive": null
+    },
+    {
+      "version": "0.2.1",
+      "tag": "v0.2.1",
+      "commit": "2a5b03af3a29f9f77b62d897ba7970bd24f8b671",
+      "archive": "Services-0.2.1.zip",
+      "archive_sha256": "ce854116a87538727bfc4220cc28fedaa1b716cf7e37c5aeb9d4a835766fb9d4",
+      "source_files": 6,
+      "nested_archive": null
+    }
+  ]
+}

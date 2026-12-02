@@ -1,0 +1,33 @@
+{
+  "package_name": "cp0-services",
+  "version": "0.2.1",
+  "app_name": "Services",
+  "bin_name": "cp0-services",
+  "description": "Inspect package-owned systemd services and control their state and boot setting.",
+  "store": {
+    "summary": "Manage installed Cardputer Zero app services and autostart.",
+    "description": "Inspect package-owned systemd services and control their state and boot setting.",
+    "categories": [
+      "System Tools"
+    ],
+    "screenshots": [
+      "screenshots/main.png"
+    ],
+    "icon": "packaging/icon.png",
+    "license": "MIT",
+    "author": {
+      "github": "BeatingLawrence",
+      "display_name": "BeatingLawrence"
+    },
+    "share_code": "CZSV",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": false,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    }
+  }
+}

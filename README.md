@@ -174,11 +174,12 @@ systemd. Run from the source directory:
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 services.py --preview preview-list.png
-python3 services.py --preview preview-transitions.png --screen transitions
-python3 services.py --preview preview-detail.png --screen detail
-python3 services.py --preview preview-errors.png --screen errors
-python3 services.py --preview preview-empty.png --screen empty
+mkdir -p build/previews
+python3 services.py --preview build/previews/preview-list.png
+python3 services.py --preview build/previews/preview-transitions.png --screen transitions
+python3 services.py --preview build/previews/preview-detail.png --screen detail
+python3 services.py --preview build/previews/preview-errors.png --screen errors
+python3 services.py --preview build/previews/preview-empty.png --screen empty
 python3 build_deb.py
 ```
 
@@ -209,11 +210,25 @@ the import commit messages record their archive provenance. These snapshots are
 release-level history, not a reconstruction of every original editing step.
 
 Use Git commits for source changes and tags for new releases. Build only the
-installable `.deb`; no ZIP backup is generated automatically. Existing release
-archives remain on disk. Packages, generated previews and caches are ignored.
+installable `.deb`; no ZIP backup is generated automatically. Original release
+archives are preserved outside this repository in `../release-archives/Services/`.
+Packages, generated previews and caches are ignored.
 
 ```sh
 git status
 git log --oneline --decorate
 git diff
 ```
+
+## Repository layout
+
+- Root: application modules, Debian builder, README, license and development dependencies.
+- `tests/`: automated checks.
+- `docs/`: publication notes and verified source history.
+- `packaging/`: draft store listing metadata.
+- `build/`: ignored new packages and local output.
+- `build/releases/`: preserved original Debian packages.
+- `build/previews/`: ignored generated UI previews.
+
+See [publication preparation](docs/PUBLISHING.md) and
+[verified source history](docs/SOURCE_HISTORY.md).
